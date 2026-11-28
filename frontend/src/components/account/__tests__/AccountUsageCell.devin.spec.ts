@@ -372,7 +372,7 @@ describe('AccountUsageCell Devin 订阅式用量展示', () => {
     expect(bar(wrapper, dailyLabel).attributes('data-stale')).toBe('true')
   })
 
-  it('本站费用折算失败不使有效的 Daily/Weekly 窗口失效', async () => {
+  it('本站费用折算失败不影响有效的 Daily/Weekly 额度显示', async () => {
     const { wrapper } = mountDevin({
       batchedUsage: {
         devin_usage: {
@@ -387,10 +387,9 @@ describe('AccountUsageCell Devin 订阅式用量展示', () => {
     await flushPromises()
 
     expect(wrapper.find('[data-test="devin-query-error"]').exists()).toBe(false)
-    expect(wrapper.get('[data-test="devin-local-cost-error"]').text()).toContain(
-      'admin.accounts.usageWindow.costUnavailable'
-    )
+    expect(wrapper.find('[data-test="devin-local-cost-error"]').exists()).toBe(false)
     expect(bar(wrapper, dailyLabel).attributes('data-stale')).toBe('false')
+    expect(bar(wrapper, dailyLabel).attributes('data-remaining')).toBe('60')
     // weekly 确实耗尽，仍按具体窗口如实提示，不因费用失败被吞掉。
     expect(wrapper.get('[data-test="devin-quota-exhausted"]').text()).toContain(weeklyLabel)
     expect(bar(wrapper, weeklyLabel).attributes('data-exhausted')).toBe('true')

@@ -583,14 +583,6 @@
           >
             {{ devinLocalCost.text }}{{ devinLocalCost.unpricedText }}
           </div>
-          <div
-            v-if="devinLocalCostError"
-            data-test="devin-local-cost-error"
-            class="truncate text-[10px] text-amber-600 dark:text-amber-400"
-            :title="devinLocalCostError"
-          >
-            {{ t('admin.accounts.usageWindow.costUnavailable') }} · {{ devinLocalCostError }}
-          </div>
         </template>
         <div v-else class="text-xs text-gray-400">-</div>
 
@@ -1624,10 +1616,6 @@ const devinQueryError = computed(() => {
   if (usageInfo.value?.error_kind === 'local_cost') return null
   return fromUsage
 })
-const devinLocalCostError = computed(() =>
-  usageInfo.value?.error_kind === 'local_cost' ? usageInfo.value.error?.trim() || null : null
-)
-
 // 数据新鲜度：复用项目已有的 vueuse 定时器做响应式；只为带 fetched_at 的 Devin 行启动。
 const DEVIN_USAGE_STALE_MS = 30 * 60 * 1000
 const devinNow = ref(Date.now())
