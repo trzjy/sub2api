@@ -271,4 +271,21 @@ describe('UsageProgressBar', () => {
       expect(percentText(-5)).not.toBe('<1%')
     })
   })
+
+  it('stale=true 时 exhausted 不强制显示 100%，也不显示已耗尽徽标', () => {
+    const wrapper = mount(UsageProgressBar, {
+      props: {
+        label: 'Weekly',
+        utilization: 20,
+        exhausted: true,
+        stale: true,
+        color: 'emerald'
+      }
+    })
+
+    expect(wrapper.get('.h-1\\.5 + span').text()).toBe('20%')
+    expect(wrapper.get('.h-1\\.5 > div').attributes('style')).toContain('width: 20%')
+    expect(wrapper.find('[data-test="usage-progress-exhausted"]').exists()).toBe(false)
+    expect(wrapper.get('.h-1\\.5 > div').classes()).toContain('bg-gray-400/70')
+  })
 })

@@ -539,7 +539,7 @@
             :title="t('admin.accounts.usageWindow.windows.daily')"
             :utilization="devinDailyBar.utilization"
             :remaining-percent="devinDailyBar.remainingPercent"
-            :exhausted="devinDailyBar.exhausted"
+            :exhausted="devinDailyExhausted"
             :stale="devinDataStale || Boolean(devinQueryError)"
             :resets-at="devinDailyBar.resetsAt"
             :window-stats="todayStats ?? null"
@@ -555,7 +555,7 @@
             :title="t('admin.accounts.usageWindow.windows.weekly')"
             :utilization="devinWeeklyBar.utilization"
             :remaining-percent="devinWeeklyBar.remainingPercent"
-            :exhausted="devinWeeklyBar.exhausted"
+            :exhausted="devinWeeklyExhausted"
             :stale="devinDataStale || Boolean(devinQueryError)"
             :resets-at="devinWeeklyBar.resetsAt"
             color="emerald"
@@ -582,6 +582,14 @@
             :title="devinLocalCost.title"
           >
             {{ devinLocalCost.text }}{{ devinLocalCost.unpricedText }}
+          </div>
+          <div
+            v-if="devinLocalCostError"
+            data-test="devin-local-cost-error"
+            class="truncate text-[10px] text-amber-600 dark:text-amber-400"
+            :title="devinLocalCostError"
+          >
+            {{ t('admin.accounts.usageWindow.costUnavailable') }} · {{ devinLocalCostError }}
           </div>
         </template>
         <div v-else class="text-xs text-gray-400">-</div>
@@ -1606,28 +1614,19 @@ const devinWeeklyBar = computed(() =>
 )
 const devinHasWindowSnapshot = computed(() => Boolean(devinDailyBar.value || devinWeeklyBar.value))
 
-// 耗尽窗口名只来自权威窗口快照，不再从 marker 猜「窗口未知」。
-const devinExhaustedWindows = computed(() => {
-  const windows: string[] = []
-  if (devinDailyBar.value?.exhausted) windows.push(t('admin.accounts.usageWindow.windows.daily'))
-  if (devinWeeklyBar.value?.exhausted) windows.push(t('admin.accounts.usageWindow.windows.weekly'))
-  return windows
-})
-// 有快照时快照说了算：即使 marker 仍在，只要没有窗口耗尽就不再宣称额度耗尽。
-// 没有快照时 marker 是唯一证据，如实显示并注明窗口数据未获取。
-const devinQuotaExhausted = computed(() => {
-  if (devinExhaustedWindows.value.length > 0) return true
-  if (devinHasWindowSnapshot.value) return false
-  return devinQuotaMarker.value
-})
-
 // 查询失败与「确实耗尽」分开：错误单独一行展示，窗口条置灰。
+// 本站费用折算失败（local_cost）只影响费用行，不否定已成功获取的额度快照。
 const devinQueryError = computed(() => {
-  const fromUsage = usageInfo.value?.error?.trim()
-  if (fromUsage) return fromUsage
   const local = error.value?.trim()
-  return local || null
+  if (local) return local
+  const fromUsage = usageInfo.value?.error?.trim()
+  if (!fromUsage) return null
+  if (usageInfo.value?.error_kind === 'local_cost') return null
+  return fromUsage
 })
+const devinLocalCostError = computed(() =>
+  usageInfo.value?.error_kind === 'local_cost' ? usageInfo.value.error?.trim() || null : null
+)
 
 // 数据新鲜度：复用项目已有的 vueuse 定时器做响应式；只为带 fetched_at 的 Devin 行启动。
 const DEVIN_USAGE_STALE_MS = 30 * 60 * 1000
@@ -1658,6 +1657,32 @@ const devinDataStale = computed(() => {
   if (!raw) return false
   const time = new Date(raw).getTime()
   return Number.isFinite(time) && devinNow.value - time > DEVIN_USAGE_STALE_MS
+})
+
+// 只有「新鲜且查询成功」的快照才能判定当前额度状态。
+// 过期或查询失败的历史快照（即使 remaining_percent=0）不能冒充当前已确认耗尽。
+const devinSnapshotTrustworthy = computed(() => !devinDataStale.value && !devinQueryError.value)
+const devinDailyExhausted = computed(
+  () => devinSnapshotTrustworthy.value && (devinDailyBar.value?.exhausted ?? false)
+)
+const devinWeeklyExhausted = computed(
+  () => devinSnapshotTrustworthy.value && (devinWeeklyBar.value?.exhausted ?? false)
+)
+
+// 耗尽窗口名只来自可信的最新窗口快照，不再从 marker 猜「窗口未知」。
+const devinExhaustedWindows = computed(() => {
+  const windows: string[] = []
+  if (devinDailyExhausted.value) windows.push(t('admin.accounts.usageWindow.windows.daily'))
+  if (devinWeeklyExhausted.value) windows.push(t('admin.accounts.usageWindow.windows.weekly'))
+  return windows
+})
+// 有可信快照时快照说了算；没有快照时 marker 是唯一证据。
+// 过期/查询失败时直接否决额度耗尽结论，仅保留错误与过期状态。
+const devinQuotaExhausted = computed(() => {
+  if (!devinSnapshotTrustworthy.value) return false
+  if (devinExhaustedWindows.value.length > 0) return true
+  if (devinHasWindowSnapshot.value) return false
+  return devinQuotaMarker.value
 })
 
 // 本站折算费用：官方单价 × 本网关记录 token（后端 devin_usage.local_cost 透传）。

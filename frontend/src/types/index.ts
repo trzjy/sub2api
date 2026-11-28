@@ -1744,6 +1744,8 @@ export interface AccountUsageInfo {
   error_code?: string
 
   error?: string            // usage 获取失败时的错误信息
+  // 错误分类：upstream=上游额度查询失败（快照无效）；local_cost=本站费用折算失败（额度快照仍有效）
+  error_kind?: string
   balance_probe?: {
     success: boolean
     remaining?: number | null

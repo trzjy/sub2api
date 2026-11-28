@@ -941,8 +941,16 @@ const flushQueuedUsageBatch = async () => {
         continue
       }
       const usage = usageMap[key] ?? null
+      const batchError = errorMap[key] ?? null
+      if (batchError && !usage) {
+        // 单账号查询失败：保留最近一次成功的快照与缓存，只更新错误状态。
+        // 与整批 HTTP 失败（下方 catch）的处理保持一致，避免一次短暂故障抹掉额度历史。
+        nextErrors[key] = batchError
+        nextLoading[key] = false
+        continue
+      }
       nextUsage[key] = usage
-      nextErrors[key] = errorMap[key] ?? null
+      nextErrors[key] = batchError
       nextLoading[key] = false
       if (usage) {
         usageBatchCache.set(accountID, { data: usage, ts: now })

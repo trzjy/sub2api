@@ -2120,7 +2120,8 @@ export default {
         windowDataUnavailable: 'Window data unavailable',
         queryFailed: 'Query failed: {reason}',
         fetchedAt: 'Fetched at {time}',
-        stale: 'Data stale'
+        stale: 'Data stale',
+        costUnavailable: 'Local cost estimation unavailable'
       },
       tokenHarbor: {
         rateLimitedPrefix: 'Until',

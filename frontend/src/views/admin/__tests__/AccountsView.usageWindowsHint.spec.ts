@@ -3,6 +3,23 @@ import { flushPromises, mount } from '@vue/test-utils'
 
 import AccountsView from '../AccountsView.vue'
 
+// isDesktopViewport 在 AccountsView 模块求值时读取 matchMedia，必须在 import 前就位。
+vi.hoisted(() => {
+  Object.defineProperty(window, 'matchMedia', {
+    writable: true,
+    value: (query: string) => ({
+      matches: true,
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => true
+    })
+  })
+})
+
 const autoRefreshCallbacks: Array<{ cb: () => unknown; interval: number }> = []
 
 vi.mock('@vueuse/core', async () => {
@@ -20,12 +37,14 @@ const {
   listAccounts,
   listWithEtag,
   getBatchTodayStats,
+  getBatchUsage,
   getAllProxies,
   getAllGroups
 } = vi.hoisted(() => ({
   listAccounts: vi.fn(),
   listWithEtag: vi.fn(),
   getBatchTodayStats: vi.fn(),
+  getBatchUsage: vi.fn(),
   getAllProxies: vi.fn(),
   getAllGroups: vi.fn()
 }))
@@ -36,6 +55,7 @@ vi.mock('@/api/admin', () => ({
       list: listAccounts,
       listWithEtag,
       getBatchTodayStats,
+      getBatchUsage,
       getUpstreamBillingProbeSettings: vi.fn().mockResolvedValue({ enabled: true, interval_minutes: 30 }),
       delete: vi.fn(),
       batchClearError: vi.fn(),
@@ -105,8 +125,11 @@ const HelpTooltipStub = {
 // Expose the manual-refresh token handed to each usage cell so the auto-refresh
 // path can be asserted without rendering the real cell.
 const UsageCellStub = {
-  props: ['account', 'todayStats', 'manualRefreshToken', 'batchedUsage'],
-  template: '<div data-test="usage-cell" :data-refresh-token="manualRefreshToken"></div>'
+  props: ['account', 'todayStats', 'manualRefreshToken', 'batchedUsage', 'batchedUsageError', 'requestBatchedUsage'],
+  template: `<div data-test="usage-cell"
+    :data-refresh-token="manualRefreshToken"
+    :data-usage="batchedUsage && batchedUsage.devin_usage ? String(batchedUsage.devin_usage.daily_remaining_percent) : 'none'"
+    :data-usage-error="batchedUsageError || ''"></div>`
 }
 
 function mountView() {
@@ -156,10 +179,25 @@ describe('admin AccountsView usage windows hint', () => {
   beforeEach(() => {
     localStorage.clear()
     autoRefreshCallbacks.length = 0
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: true,
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn()
+      }))
+    })
 
     listAccounts.mockReset()
     listWithEtag.mockReset()
     getBatchTodayStats.mockReset()
+    getBatchUsage.mockReset()
+    getBatchUsage.mockResolvedValue({ usage: {}, errors: {} })
     getAllProxies.mockReset()
     getAllGroups.mockReset()
 
@@ -226,6 +264,56 @@ describe('admin AccountsView usage windows hint', () => {
     )).toBe(true)
     const columns = wrapper.getComponent(DataTableStub).props('columns') as Array<{ key: string; sortable: boolean }>
     expect(columns.find(column => column.key === 'upstream_billing_rate')?.sortable).toBe(true)
+  })
+
+  it('per-account usage failure keeps the last successful snapshot instead of wiping it', async () => {
+    listAccounts.mockResolvedValue({
+      items: [{
+        id: 992,
+        name: 'devin-992',
+        platform: 'devin',
+        type: 'apikey',
+        status: 'active',
+        schedulable: true,
+        created_at: '2026-11-28T00:00:00Z',
+        updated_at: '2026-11-28T00:00:00Z'
+      }],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      pages: 1
+    })
+    getBatchUsage.mockResolvedValueOnce({
+      usage: {
+        '992': {
+          source: 'active',
+          devin_usage: { daily_remaining_percent: 40, weekly_remaining_percent: 60 }
+        }
+      },
+      errors: {}
+    })
+    const wrapper = mountView()
+    await flushPromises()
+    const cell = wrapper.getComponent(UsageCellStub)
+    const requestUsage = cell.props('requestBatchedUsage') as (account: unknown, opts?: unknown) => void
+
+    requestUsage({ id: 992, platform: 'devin', type: 'apikey' })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    await flushPromises()
+    expect(wrapper.get('[data-test="usage-cell"]').attributes('data-usage')).toBe('40')
+
+    // 上游查询失败：后端只给 errors，不给 usage；旧成功快照必须保留。
+    getBatchUsage.mockResolvedValueOnce({
+      usage: { '992': null },
+      errors: { '992': 'devin status query failed' }
+    })
+    requestUsage({ id: 992, platform: 'devin', type: 'apikey' }, { force: true })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    await flushPromises()
+
+    const usageCell = wrapper.get('[data-test="usage-cell"]')
+    expect(usageCell.attributes('data-usage')).toBe('40')
+    expect(usageCell.attributes('data-usage-error')).toBe('devin status query failed')
   })
 
   it('auto refresh also advances the usage refresh token so Devin batch quota is refetched', async () => {

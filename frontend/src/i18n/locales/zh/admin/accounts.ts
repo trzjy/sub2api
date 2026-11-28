@@ -957,7 +957,8 @@ export default {
         windowDataUnavailable: '窗口数据未获取',
         queryFailed: '查询失败：{reason}',
         fetchedAt: '获取于 {time}',
-        stale: '数据已过期'
+        stale: '数据已过期',
+        costUnavailable: '本站费用折算不可用'
       },
       tokenHarbor: {
         rateLimitedPrefix: '限流至',

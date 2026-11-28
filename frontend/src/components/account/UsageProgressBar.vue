@@ -63,7 +63,7 @@
         {{ t('admin.accounts.usageWindow.remaining', { percent: displayRemainingPercent }) }}
       </span>
       <span
-        v-if="exhausted"
+        v-if="exhausted && !stale"
         data-test="usage-progress-exhausted"
         class="shrink-0 rounded bg-red-100 px-1 py-0.5 text-[10px] font-medium text-red-700 dark:bg-red-900/40 dark:text-red-300"
       >
@@ -219,7 +219,8 @@ const textClass = computed(() => {
 
 // Bar width (capped at 100%)
 const barWidth = computed(() => {
-  if (props.exhausted) return '100%'
+  // 过期/查询失败的数据即使记录过耗尽，也不强制画满 100%（与置灰状态一致）。
+  if (props.exhausted && !props.stale) return '100%'
   if (props.unknownUsage) return '0%'
   return `${Math.min(Math.max(props.utilization, 0), 100)}%`
 })
@@ -238,7 +239,7 @@ const displayRemainingPercent = computed(() => {
 
 // Display percentage (cap at 999% for readability)
 const displayPercent = computed(() => {
-  if (props.exhausted) return '100%'
+  if (props.exhausted && !props.stale) return '100%'
   if (props.unknownUsage) return '—'
   const percent = Math.round(
     props.remainingCapacity

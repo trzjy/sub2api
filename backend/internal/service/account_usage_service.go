@@ -265,6 +265,9 @@ type UsageInfo struct {
 
 	// 获取 usage 时的错误信息（降级返回，而非 500）
 	Error string `json:"error,omitempty"`
+	// ErrorKind 机器可读的错误分类：upstream=上游额度查询失败（快照无效）；
+	// local_cost=本站费用折算失败（额度快照仍然有效）。
+	ErrorKind string `json:"error_kind,omitempty"`
 
 	// 受控自定义余额探测结果。普通 API Key 账号可显式配置上游 JSON 余额端点，
 	// 该字段只承载探测返回值，不参与本地余额扣费。
@@ -379,11 +382,29 @@ func supportsAnthropicPassiveUsage(account *Account) bool {
 	return account != nil && account.IsAnthropicOAuthOrSetupToken()
 }
 
+const (
+	usageErrorKindUpstream  = "upstream"
+	usageErrorKindLocalCost = "local_cost"
+)
+
 func batchUsageErrorMessage(err error) string {
 	if err == nil {
 		return ""
 	}
 	return err.Error()
+}
+
+// devinErrorOnlyUsageMessage 判断批量结果里的 Devin 降级对象是否应归入 errors。
+// 只有「上游状态查询失败且没有 DevinUsage」才属于此类；本站费用折算失败带着
+// 有效的 DevinUsage，必须留在 usage 中，不能让 Daily/Weekly 额度窗口失效。
+func devinErrorOnlyUsageMessage(account *Account, usage *UsageInfo) string {
+	if account == nil || account.Platform != PlatformDevin || usage == nil || usage.Error == "" {
+		return ""
+	}
+	if usage.ErrorKind == usageErrorKindLocalCost || usage.DevinUsage != nil {
+		return ""
+	}
+	return usage.Error
 }
 
 func (s *AccountUsageService) getUsageForAccount(ctx context.Context, account *Account, forceProbe bool) (*UsageInfo, error) {
@@ -403,12 +424,15 @@ func (s *AccountUsageService) getUsageForAccount(ctx context.Context, account *A
 	if account.Platform == PlatformDevin {
 		st, err := NewDevinStatusClient().Fetch(ctx, account.GetDevinToken())
 		if err != nil {
-			return &UsageInfo{Source: "active", Error: err.Error()}, nil
+			// 上游额度查询失败：-error-only 对象会被批量接口路由到 errors，
+			// 不得覆盖前端已有的成功快照。
+			return &UsageInfo{Source: "active", Error: err.Error(), ErrorKind: usageErrorKindUpstream}, nil
 		}
-		// 按 Devin 官方单价 × 本网关 token 折算本站费用；查询失败经 UsageInfo.Error 暴露（失败关闭）。
+		// 按 Devin 官方单价 × 本网关 token 折算本站费用。折算失败只影响费用行，
+		// 已成功获取的 Daily/Weekly 额度快照仍然有效。
 		lc, lcErr := s.computeDevinLocalCost(ctx, account, st)
 		if lcErr != nil {
-			return &UsageInfo{Source: "active", UpdatedAt: &st.FetchedAt, DevinUsage: st, Error: "devin local cost: " + lcErr.Error()}, nil
+			return &UsageInfo{Source: "active", UpdatedAt: &st.FetchedAt, DevinUsage: st, Error: "devin local cost: " + lcErr.Error(), ErrorKind: usageErrorKindLocalCost}, nil
 		}
 		st.LocalCost = lc
 		return &UsageInfo{Source: "active", UpdatedAt: &st.FetchedAt, DevinUsage: st}, nil
@@ -636,6 +660,10 @@ func (s *AccountUsageService) GetUsageBatch(ctx context.Context, accountIDs []in
 			defer mu.Unlock()
 			if usageErr != nil {
 				errorsByAccount[id] = batchUsageErrorMessage(usageErr)
+				return nil
+			}
+			if message := devinErrorOnlyUsageMessage(account, usage); message != "" {
+				errorsByAccount[id] = message
 				return nil
 			}
 			usageByAccount[id] = usage

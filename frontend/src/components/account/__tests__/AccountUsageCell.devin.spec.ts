@@ -328,6 +328,74 @@ describe('AccountUsageCell Devin 订阅式用量展示', () => {
     expect(wrapper.find('[data-test="devin-quota-exhausted"]').exists()).toBe(false)
   })
 
+  it('过期快照即使 remaining=0 也不判定为当前已耗尽', async () => {
+    const { wrapper } = mountDevin({
+      account: { devin_quota_exhausted: true },
+      batchedUsage: {
+        devin_usage: {
+          daily_remaining_percent: 0,
+          weekly_remaining_percent: 0,
+          fetched_at: '2026-11-27T00:00:00Z'
+        }
+      }
+    })
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="devin-quota-exhausted"]').exists()).toBe(false)
+    expect(bar(wrapper, dailyLabel).attributes('data-exhausted')).toBe('false')
+    expect(bar(wrapper, weeklyLabel).attributes('data-exhausted')).toBe('false')
+    expect(bar(wrapper, dailyLabel).attributes('data-stale')).toBe('true')
+    expect(wrapper.get('[data-test="devin-freshness"]').text()).toContain(
+      'admin.accounts.usageWindow.stale'
+    )
+  })
+
+  it('查询失败且旧快照 remaining=0 时不宣称额度耗尽', async () => {
+    const { wrapper } = mountDevin({
+      account: { devin_quota_exhausted: true },
+      batchedUsage: {
+        devin_usage: {
+          daily_remaining_percent: 0,
+          weekly_remaining_percent: 40,
+          fetched_at: '2026-11-28T11:50:00Z'
+        },
+        error: 'devin upstream status query failed'
+      }
+    })
+    await flushPromises()
+
+    expect(wrapper.get('[data-test="devin-query-error"]').text()).toContain(
+      'devin upstream status query failed'
+    )
+    expect(wrapper.find('[data-test="devin-quota-exhausted"]').exists()).toBe(false)
+    expect(bar(wrapper, dailyLabel).attributes('data-exhausted')).toBe('false')
+    expect(bar(wrapper, dailyLabel).attributes('data-stale')).toBe('true')
+  })
+
+  it('本站费用折算失败不使有效的 Daily/Weekly 窗口失效', async () => {
+    const { wrapper } = mountDevin({
+      batchedUsage: {
+        devin_usage: {
+          daily_remaining_percent: 60,
+          weekly_remaining_percent: 0,
+          fetched_at: '2026-11-28T11:50:00Z'
+        },
+        error: 'devin local cost: compute failed',
+        error_kind: 'local_cost'
+      }
+    })
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="devin-query-error"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="devin-local-cost-error"]').text()).toContain(
+      'admin.accounts.usageWindow.costUnavailable'
+    )
+    expect(bar(wrapper, dailyLabel).attributes('data-stale')).toBe('false')
+    // weekly 确实耗尽，仍按具体窗口如实提示，不因费用失败被吞掉。
+    expect(wrapper.get('[data-test="devin-quota-exhausted"]').text()).toContain(weeklyLabel)
+    expect(bar(wrapper, weeklyLabel).attributes('data-exhausted')).toBe('true')
+  })
+
   it('手动刷新令牌变化时重新请求批量用量', async () => {
     const { wrapper, requestBatchedUsage } = mountDevin({
       manualRefreshToken: 1,
