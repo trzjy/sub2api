@@ -772,6 +772,16 @@ func (p *AccountHealthRecoveryProbeService) probeAccountWithReason(ctx context.C
 	// 记 Info 并不再补探该账号。
 	state.ProbeAttempts++
 	state.ConsecutiveSuccesses = 0
+	// 存量 Devin 额度耗尽 marker 由旧代码写入：没有 quota_window，error_message
+	// 写死 "daily"（实际是 weekly）。探针已拿到真实 trailer 文案，据此补全归因，
+	// 让管理端能在 GetUserStatus 不返回 weekly 百分比时仍显示正确的耗尽窗口。
+	if state.MatchedKeyword == devinUpstreamQuotaExhaustedMarker && state.QuotaWindow == "" {
+		if window := devinQuotaExhaustedWindowFromMessage(err.Error()); window != "" {
+			state.QuotaWindow = window
+			state.ErrorMessage = err.Error()
+			state.TriggeredAtUnix = time.Now().Unix()
+		}
+	}
 	if !p.persistProbeState(ctx, acc.ID, expectedUntil, state) {
 		logger.L().Info("probe attempt bump skipped: temp-unsched generation taken over",
 			zap.Int64("account_id", acc.ID),

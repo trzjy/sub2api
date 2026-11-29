@@ -119,14 +119,20 @@ func devinQuotaExhaustedWindow(body []byte) string {
 	if code != "failed_precondition" {
 		return ""
 	}
-	msg := strings.ToLower(gjson.GetBytes(body, "error.message").String())
-	if !strings.Contains(msg, "quota has been exhausted") {
+	return devinQuotaExhaustedWindowFromMessage(gjson.GetBytes(body, "error.message").String())
+}
+
+// devinQuotaExhaustedWindowFromMessage 与 devinQuotaExhaustedWindow 同口径，只是入参是
+// 已取出的错误文案（恢复探针拿到的是拼接后的 trailer 文案，不是完整 JSON body）。
+func devinQuotaExhaustedWindowFromMessage(message string) string {
+	lower := strings.ToLower(message)
+	if !strings.Contains(lower, "quota has been exhausted") {
 		return ""
 	}
-	if strings.Contains(msg, "weekly") {
+	if strings.Contains(lower, "weekly") {
 		return "weekly"
 	}
-	if strings.Contains(msg, "daily") {
+	if strings.Contains(lower, "daily") {
 		return "daily"
 	}
 	return ""

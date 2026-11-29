@@ -41,6 +41,15 @@ func TestDevinQuotaExhaustedWindow(t *testing.T) {
 	}
 }
 
+// 恢复探针拿到的是拼接后的 trailer 文案；存量 marker 的归因补写依赖此口径一致。
+func TestDevinQuotaExhaustedWindowFromMessage(t *testing.T) {
+	require.Equal(t, "weekly", devinQuotaExhaustedWindowFromMessage(
+		"devin probe upstream trailer error: failed_precondition: Your weekly usage quota has been exhausted."))
+	require.Equal(t, "daily", devinQuotaExhaustedWindowFromMessage(
+		"devin probe upstream trailer error: failed_precondition: Your daily usage quota has been exhausted."))
+	require.Empty(t, devinQuotaExhaustedWindowFromMessage("devin probe upstream trailer error: weekly maintenance"))
+}
+
 func TestAccountDevinQuotaExhaustedInfo(t *testing.T) {
 	account := &Account{
 		Platform: PlatformDevin,
