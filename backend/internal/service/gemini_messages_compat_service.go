@@ -1303,6 +1303,27 @@ func (s *GeminiMessagesCompatService) forwardCursorOpenAICompatibleMessages(
 	requestID := resp.Header.Get("x-request-id")
 	if resp.StatusCode >= 400 {
 		respBody := s.readUpstreamErrorBody(resp)
+		if resp.StatusCode == http.StatusForbidden && isCursorUpstreamQuotaInsufficient403(account, extractUpstreamErrorMessage(respBody), respBody) {
+			return nil, &UpstreamFailoverError{
+				StatusCode:        http.StatusForbidden,
+				ResponseBody:      respBody,
+				Scope:             GatewayFailureScopeAccount,
+				Reason:            CursorQuotaExhaustedReason,
+				NextAccountAction: NextAccountRetry,
+				ClientStatusCode:  http.StatusTooManyRequests,
+			}
+		}
+		if resp.StatusCode >= http.StatusInternalServerError {
+			if s.rateLimitService != nil {
+				s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, mappedModel)
+			}
+			return nil, &UpstreamFailoverError{
+				StatusCode:        resp.StatusCode,
+				ResponseBody:      respBody,
+				Scope:             GatewayFailureScopeAccount,
+				NextAccountAction: NextAccountRetry,
+			}
+		}
 		return nil, s.writeClaudeError(c, resp.StatusCode, "upstream_error", extractUpstreamErrorMessage(respBody))
 	}
 
@@ -4895,6 +4916,27 @@ func (s *GeminiMessagesCompatService) forwardCursorOpenAICompatibleNative(
 	requestID := resp.Header.Get("x-request-id")
 	if resp.StatusCode >= 400 {
 		respBody := s.readUpstreamErrorBody(resp)
+		if resp.StatusCode == http.StatusForbidden && isCursorUpstreamQuotaInsufficient403(account, extractUpstreamErrorMessage(respBody), respBody) {
+			return nil, &UpstreamFailoverError{
+				StatusCode:        http.StatusForbidden,
+				ResponseBody:      respBody,
+				Scope:             GatewayFailureScopeAccount,
+				Reason:            CursorQuotaExhaustedReason,
+				NextAccountAction: NextAccountRetry,
+				ClientStatusCode:  http.StatusTooManyRequests,
+			}
+		}
+		if resp.StatusCode >= http.StatusInternalServerError {
+			if s.rateLimitService != nil {
+				s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, mappedModel)
+			}
+			return nil, &UpstreamFailoverError{
+				StatusCode:        resp.StatusCode,
+				ResponseBody:      respBody,
+				Scope:             GatewayFailureScopeAccount,
+				NextAccountAction: NextAccountRetry,
+			}
+		}
 		return nil, s.writeGoogleError(c, resp.StatusCode,
 			extractUpstreamErrorMessage(respBody))
 	}

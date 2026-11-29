@@ -1207,6 +1207,16 @@ func (h *GatewayHandler) handleGeminiFailoverExhausted(c *gin.Context, failoverE
 	statusCode := failoverErr.StatusCode
 	responseBody := failoverErr.ResponseBody
 
+	// Cursor 额度耗尽是终态：全池候选都因额度被排除时回 429 + 既有池耗尽文案，
+	// 禁止透传 kncy 上游原文（与 gateway_handler.go 的 handleFailoverExhausted 同口径）。
+	if service.IsCursorQuotaExhaustedReason(failoverErr.Reason) {
+		message := cursorPoolExhaustedMessage(c)
+		status := cursorPoolExhaustedStatus(failoverErr)
+		service.SetOpsUpstreamError(c, status, message, "")
+		googleError(c, status, message)
+		return
+	}
+
 	// 先检查透传规则
 	if h.errorPassthroughService != nil && len(responseBody) > 0 {
 		if rule := h.errorPassthroughService.MatchRule(service.PlatformGemini, statusCode, responseBody); rule != nil {
