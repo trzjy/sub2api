@@ -1848,6 +1848,9 @@ func (s *CursorExecutionService) runCursorAgentRunPump(
 					zap.String("upstream_model", session.spec.upstreamModel))
 				cursorPhaseLog(session.phaseContext(), zapcore.InfoLevel, "upstream_parameter_notice", opts.model,
 					noticeFields...)
+				// 默认关闭的诊断钩子：仅在 SUB2API_CURSOR_REJECT_DUMP=1 时把入站
+				// 请求体脱敏落盘，供重放做根因 A/B。失败只 warn，不改任何语义。
+				maybeDumpCursorRejectedRequest(session.phaseContext(), req, session.spec.accountID, opts.model)
 			}
 			cursorPhaseLog(session.phaseContext(), zapcore.InfoLevel, "response_parse_done", opts.model,
 				parseDoneFields...)
