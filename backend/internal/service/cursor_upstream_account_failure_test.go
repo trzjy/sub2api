@@ -477,3 +477,100 @@ func TestTempUnscheduleCursorUpstreamFailureProtocolPollutionCooldown(t *testing
 		require.Equal(t, recoveryModeUnavailable, repo.mode)
 	})
 }
+
+// ---------------------------------------------------------------------------
+// 参数拒绝（「该模型参数暂不支持，请切换模型+新开对话」）的换号语义
+// ---------------------------------------------------------------------------
+
+// TestCursorParameterUnsupportedNoBodySwitchesAccount 覆盖：上游完整回吐参数拒绝模板、
+// 尚未发布正文且未交付工具批时，错误必须变成可换号 failover（502 / account scope /
+// cursor_unsupported_model_parameters / NextAccountRetry），且原哨兵链保留。
+func TestCursorParameterUnsupportedNoBodySwitchesAccount(t *testing.T) {
+	ctx, logs := cursorPhaseObserverCtx(t, "req-param-failover")
+	svc, c := newCursorRLStopService(t, cursorNoticeBody(t, cursorNoticeWithEvent))
+
+	acc := cursorOutboundAccount(1, 11, "BEARER-ACCOUNT-A")
+	res, err := executeCursorForTest(t, svc, ctx, c, acc,
+		cursorRLStopRequestBody(false), "cursor-sonnet", false, time.Now())
+	require.Error(t, err)
+	require.Nil(t, res, "参数拒绝不得返回成功结果")
+
+	var fe *UpstreamFailoverError
+	require.ErrorAs(t, err, &fe, "未发布正文的参数拒绝必须换号")
+	require.Equal(t, 502, fe.StatusCode)
+	require.Equal(t, GatewayFailureReason("cursor_unsupported_model_parameters"), fe.Reason)
+	require.Equal(t, GatewayFailureScopeAccount, fe.Scope)
+	require.Equal(t, NextAccountRetry, fe.NextAccountAction)
+	require.Equal(t, 502, fe.ClientStatusCode)
+	require.True(t, fe.ShouldRetryNextAccount())
+	require.False(t, fe.RetryableOnSameAccount, "概率性参数拒绝应换号，不应让用户再等一次同账号超时")
+	// errors.Join 保留原链：终态语义、usage 判定与 CursorUserFacingError 都不丢。
+	require.ErrorIs(t, err, ErrCursorUpstreamParameterUnsupported)
+
+	// 脱敏诊断：phase 名稳定可 grep，只记固定安全字段。
+	require.Equal(t, 1, phaseCount(logs, "cursor_unsupported_model_parameters_failover"))
+	require.Equal(t, "1", frameEvidencePhaseField(logs, "cursor_unsupported_model_parameters_failover", "account_id"))
+	require.Equal(t, "false", frameEvidencePhaseField(logs, "cursor_unsupported_model_parameters_failover", "body_published"))
+	require.Equal(t, "0", frameEvidencePhaseField(logs, "cursor_unsupported_model_parameters_failover", "delivered_batches"))
+	require.Equal(t, "upstream_rejected_model_parameters", frameEvidencePhaseField(logs, "cursor_unsupported_model_parameters_failover", "reason"))
+	phaseLogs := logs.FilterField(zap.String("phase", "cursor_unsupported_model_parameters_failover"))
+	require.False(t, observedContainsText(phaseLogs, cursorNoticeWithEvent), "模板原文/事件号不得落盘")
+	require.False(t, observedContainsText(phaseLogs, "BEARER-ACCOUNT-A"), "凭据不得落盘")
+
+	// 取证链不断：提前判定只扣留正文发布，不动取证，notice 事件仍落盘。
+	require.Equal(t, 1, phaseCount(logs, "upstream_parameter_notice"))
+	require.Equal(t, "true", frameEvidencePhaseField(logs, "upstream_parameter_notice", "notice_is_entire_reply"))
+	require.Equal(t, "11", frameEvidencePhaseField(logs, "upstream_parameter_notice", "usage_input"))
+	require.Equal(t, "7", frameEvidencePhaseField(logs, "upstream_parameter_notice", "usage_output"))
+}
+
+// TestCursorParameterUnsupportedStreamSuppressesBodyAndSwitchesAccount 覆盖流式路径的新不变量：
+// 参数拒绝模板在 emitStreamText 之前被扣留，不作为正文发布（bodyPublished 保持 false，
+// 门禁成立），因此流式请求同样能换号；原终态哨兵仍成立，取证事件不丢。
+// 这同时守住「禁止 mid-stream 换号」的防线：一旦有人移除提前扣留，文本发布后门禁会拦住换号，
+// 本用例的 ErrorAs/body_published 断言会立刻变红。
+func TestCursorParameterUnsupportedStreamSuppressesBodyAndSwitchesAccount(t *testing.T) {
+	ctx, logs := cursorPhaseObserverCtx(t, "req-param-failover-stream")
+	svc, c := newCursorRLStopService(t, cursorNoticeBody(t, cursorNoticeWithEvent))
+
+	acc := cursorOutboundAccount(1, 11, "BEARER-ACCOUNT-A")
+	res, err := executeCursorForTest(t, svc, ctx, c, acc,
+		cursorRLStopRequestBody(true), "cursor-sonnet", true, time.Now())
+	require.Error(t, err)
+	require.Nil(t, res, "参数拒绝不得返回成功结果")
+
+	var fe *UpstreamFailoverError
+	require.ErrorAs(t, err, &fe, "模板被扣留、bodyPublished 保持 false，门禁成立，流式也应换号")
+	require.Equal(t, GatewayFailureScopeAccount, fe.Scope)
+	require.Equal(t, NextAccountRetry, fe.NextAccountAction)
+	require.True(t, fe.ShouldRetryNextAccount())
+	require.ErrorIs(t, err, ErrCursorUpstreamParameterUnsupported, "原终态错误链必须保留")
+
+	require.Equal(t, 1, phaseCount(logs, "cursor_unsupported_model_parameters_failover"))
+	require.Equal(t, "false", frameEvidencePhaseField(logs, "cursor_unsupported_model_parameters_failover", "body_published"))
+	require.Equal(t, 1, phaseCount(logs, "upstream_parameter_notice"), "取证事件不得丢")
+}
+
+// TestCursorParameterUnsupportedFailoverStillSkipsSettlement 覆盖：新增换号分支不得把参数拒绝
+// 变成成功回复或伪造 usage —— 沿用「notice 作为整条回复时 usage 不完整/不结算」断言口径。
+func TestCursorParameterUnsupportedFailoverStillSkipsSettlement(t *testing.T) {
+	ctx, _ := cursorPhaseObserverCtx(t, "req-param-failover-settle")
+	settlement := &cursorFullChainSettlement{}
+	ctx = WithCursorSessionHandover(ctx, &cursorTestHandover{settlement: settlement.hook})
+
+	svc, c := newCursorRLStopService(t, cursorNoticeBody(t, cursorNoticeWithEvent))
+	acc := cursorOutboundAccount(1, 11, "BEARER-ACCOUNT-A")
+	res, err := executeCursorForTest(t, svc, ctx, c, acc,
+		cursorRLStopRequestBody(false), "cursor-sonnet", false, time.Now())
+	require.Error(t, err)
+	require.Nil(t, res, "参数拒绝不得返回成功结果")
+	require.ErrorIs(t, err, ErrCursorUpstreamParameterUnsupported)
+
+	var fe *UpstreamFailoverError
+	require.ErrorAs(t, err, &fe, "新分支必须启用换号")
+
+	require.Eventually(t, func() bool {
+		calls, complete := settlement.snapshot()
+		return calls == 1 && complete == 0
+	}, time.Second, time.Millisecond, "parameter rejection must skip normal settlement")
+}

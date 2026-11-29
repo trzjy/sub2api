@@ -745,6 +745,37 @@ func (s *CursorExecutionService) Execute(
 			}
 			return
 		}
+		// 参数拒绝（上游完整回吐固定模板「该模型参数暂不支持，请切换其他模型使用；若仍提示，则切换模型+新开对话」）：
+		// 本组硬编码参数本身正确，上游对同一账号/同一组参数是概率性拒绝，因此这不是请求侧问题，
+		// 也不代表账号需要停用或冷却。与模型不可用同一分类点：换成可换号错误，由既有 failover
+		// 循环换到本组下一个 cursor 账号；不调任何停号/冷却回调。
+		//
+		// 关键契约：换号构造**不得**整体替换原始错误——用 errors.Join 同时保留两条链：
+		// errors.As(err, &fe) 拿到 *UpstreamFailoverError（换号语义），
+		// errors.Is(err, ErrCursorUpstreamParameterUnsupported) 仍成立，维持「不结算 usage /
+		// 不当成功回复」与 CursorUserFacingError 既有语义。换号判据仍为未发布正文 && 未交付工具批
+		// （禁止 mid-stream 换号），不满足时原样返回。
+		// 日志只记固定安全字段，绝不落上游原文/模板原文/凭据。
+		var upe *CursorParameterUnsupportedError
+		if errors.As(err, &upe) {
+			cursorPhaseLog(ctx, zapcore.WarnLevel, "cursor_unsupported_model_parameters_failover", originalModel,
+				zap.Int64("account_id", account.ID),
+				zap.Bool("body_published", session.bodyPublished),
+				zap.Int("delivered_batches", int(session.deliveredBatchSeq)),
+				zap.String("reason", "upstream_rejected_model_parameters"))
+			if !session.bodyPublished && session.deliveredBatchSeq == 0 {
+				err = errors.Join(&UpstreamFailoverError{
+					StatusCode:        http.StatusBadGateway,
+					Stage:             GatewayFailureStage("upstream"),
+					Scope:             GatewayFailureScopeAccount,
+					Reason:            GatewayFailureReason("cursor_unsupported_model_parameters"),
+					NextAccountAction: NextAccountRetry,
+					ClientStatusCode:  http.StatusBadGateway,
+					ClientMessage:     infraerrors.CursorExecModelUnavailable,
+				}, err)
+			}
+			return
+		}
 		// 上游对本账号回吐「非业务码」的终态错误（Connect 传输码：internal / unknown /
 		// unavailable 等，典型报文 internal: Cannot read properties of undefined (reading
 		// 'toString')）：这表示该账号当下无法服务，不是请求侧问题，因此不能把 502 直接
@@ -1154,7 +1185,7 @@ func (s *CursorExecutionService) cursorResumeRebuildError(
 			matched = true
 		}
 	}
-			// ERROR_OPENAI 是本分支的唯一业务码例外（上游自身故障，非请求侧问题）。
+	// ERROR_OPENAI 是本分支的唯一业务码例外（上游自身故障，非请求侧问题）。
 	if !matched {
 		return nil
 	}
