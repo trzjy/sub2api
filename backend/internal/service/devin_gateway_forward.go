@@ -553,7 +553,7 @@ streamLoop:
 					// 响应已写出，无法换号；额度耗尽仍是账号级事实，必须停调，
 					// 让后续请求不再命中该账号（恢复由恢复探针判定）。
 					if isDevinUpstreamQuotaExhausted(account, payload) {
-						s.parkDevinQuotaExhausted(ctx, account)
+						s.parkDevinQuotaExhausted(ctx, account, payload)
 					}
 					opsMsg := sanitizeUpstreamErrorMessage(msg)
 					if opsMsg == "" {

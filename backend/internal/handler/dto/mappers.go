@@ -339,6 +339,9 @@ func AccountFromServiceShallow(a *service.Account) *Account {
 	now := time.Now()
 	out.QuotaDimensions = accountQuotaDimensionsFromService(a, now)
 	out.BalanceLow = accountBalanceLowFromExtra(a)
+	// Devin 额度耗尽的窗口归因：来自上游 failed_precondition 的真实文案与触发时间，
+	// 让管理端能在 GetUserStatus 不返回 weekly 百分比时仍如实显示每周耗尽。
+	out.DevinQuotaExhaustedWindow, out.DevinQuotaExhaustedAt, out.DevinQuotaExhaustedMessage = a.DevinQuotaExhaustedInfo()
 	// 后端选路事实源 RelayProbeTargetURL 的布尔投影（enabled 且 URL 可解析/可推导）。
 	// 本层只投影，不重新推导 URL 规则——单一事实源在 service（禁区本体不动）。
 	// RelayProbeTargetURL 返回 (string, bool)，bool 即"已选中 relay 目标"的有效探测能力。
@@ -668,7 +671,11 @@ func AccountListItemFromAccount(a *Account) *AccountListItem {
 		Schedulable: a.Schedulable, RateLimitedAt: a.RateLimitedAt, RateLimitResetAt: a.RateLimitResetAt,
 		OverloadUntil: a.OverloadUntil, TempUnschedulableUntil: a.TempUnschedulableUntil,
 		TempUnschedulableReason: a.TempUnschedulableReason, TempUnschedulableActive: a.TempUnschedulableActive,
-		DevinQuotaExhausted: a.DevinQuotaExhausted, SessionWindowStart: a.SessionWindowStart,
+		DevinQuotaExhausted: a.DevinQuotaExhausted,
+		DevinQuotaExhaustedWindow: a.DevinQuotaExhaustedWindow,
+		DevinQuotaExhaustedAt: a.DevinQuotaExhaustedAt,
+		DevinQuotaExhaustedMessage: a.DevinQuotaExhaustedMessage,
+		SessionWindowStart: a.SessionWindowStart,
 		SessionWindowEnd: a.SessionWindowEnd, SessionWindowStatus: a.SessionWindowStatus,
 		WindowCostLimit: a.WindowCostLimit, WindowCostStickyReserve: a.WindowCostStickyReserve,
 		MaxSessions: a.MaxSessions, SessionIdleTimeoutMin: a.SessionIdleTimeoutMin, BaseRPM: a.BaseRPM,

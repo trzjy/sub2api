@@ -14,7 +14,9 @@ const genericKeys = [
   'windowDataUnavailable',
   'queryFailed',
   'fetchedAt',
-  'stale'
+  'stale',
+  'costUnavailable',
+  'quotaExhaustedDetail'
 ] as const
 
 function placeholders(value: string): string[] {

@@ -168,7 +168,8 @@ func TestParkDevinQuotaExhaustedWritesMarker(t *testing.T) {
 	account := &Account{ID: 992, Platform: PlatformDevin}
 	before := time.Now()
 
-	svc.parkDevinQuotaExhausted(context.Background(), account)
+	weeklyBody := []byte(`{"error":{"code":"failed_precondition","message":"Your weekly usage quota has been exhausted."}}`)
+	svc.parkDevinQuotaExhausted(context.Background(), account, weeklyBody)
 
 	require.Len(t, repo.calls, 1, "must write the account to temp-unschedulable exactly once")
 	call := repo.calls[0]
@@ -180,7 +181,9 @@ func TestParkDevinQuotaExhaustedWritesMarker(t *testing.T) {
 	require.Equal(t, devinUpstreamQuotaExhaustedMarker, state.MatchedKeyword,
 		"reason must carry the probe-recoverable marker")
 	require.Equal(t, http.StatusOK, state.StatusCode)
-	require.NotEmpty(t, state.ErrorMessage)
+	require.Equal(t, "weekly", state.QuotaWindow,
+		"real upstream message must attribute the exhausted window")
+	require.Contains(t, state.ErrorMessage, "weekly usage quota has been exhausted")
 }
 
 // TestParkDevinQuotaExhaustedSurvivesCanceledContext 覆盖外审 must_fix：
@@ -194,7 +197,7 @@ func TestParkDevinQuotaExhaustedSurvivesCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // 模拟客户端断开后已取消的请求 ctx
 
-	svc.parkDevinQuotaExhausted(ctx, account)
+	svc.parkDevinQuotaExhausted(ctx, account, nil)
 
 	require.Len(t, repo.calls, 1, "canceled parent ctx must not drop the park write")
 	require.NoError(t, repo.calls[0].ctxErr,
@@ -210,18 +213,18 @@ func TestParkDevinQuotaExhaustedNilSafety(t *testing.T) {
 	svc := &OpenAIGatewayService{accountRepo: repo}
 
 	require.NotPanics(t, func() {
-		svc.parkDevinQuotaExhausted(context.Background(), nil)
+		svc.parkDevinQuotaExhausted(context.Background(), nil, nil)
 	}, "nil account must not panic")
 	require.Empty(t, repo.calls, "nil account must not write")
 
 	noRepoSvc := &OpenAIGatewayService{}
 	require.NotPanics(t, func() {
-		noRepoSvc.parkDevinQuotaExhausted(context.Background(), &Account{ID: 1, Platform: PlatformDevin})
+		noRepoSvc.parkDevinQuotaExhausted(context.Background(), &Account{ID: 1, Platform: PlatformDevin}, nil)
 	}, "nil accountRepo must not panic")
 
 	var nilSvc *OpenAIGatewayService
 	require.NotPanics(t, func() {
-		nilSvc.parkDevinQuotaExhausted(context.Background(), &Account{ID: 1, Platform: PlatformDevin})
+		nilSvc.parkDevinQuotaExhausted(context.Background(), &Account{ID: 1, Platform: PlatformDevin}, nil)
 	}, "nil service must not panic")
 
 	require.Empty(t, repo.calls, "no invalid input may produce a write")

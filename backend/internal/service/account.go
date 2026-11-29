@@ -239,6 +239,20 @@ func (a *Account) IsParkedPendingDevinQuotaRecovery() bool {
 	return state.MatchedKeyword == devinUpstreamQuotaExhaustedMarker
 }
 
+// DevinQuotaExhaustedInfo 返回 Devin 额度耗尽停调的窗口归因、真实文案与触发时间。
+// 第三/四个返回值分别是触发时间（Unix 秒）与上游原始文案；没有 marker 或解析
+// 失败时全部返回零值，调用方不得据此宣称额度耗尽。
+func (a *Account) DevinQuotaExhaustedInfo() (window string, triggeredAt int64, message string) {
+	if !a.IsParkedPendingDevinQuotaRecovery() {
+		return "", 0, ""
+	}
+	var state TempUnschedState
+	if err := json.Unmarshal([]byte(a.TempUnschedulableReason), &state); err != nil {
+		return "", 0, ""
+	}
+	return state.QuotaWindow, state.TriggeredAtUnix, state.ErrorMessage
+}
+
 func (a *Account) IsSchedulable() bool {
 	if !a.IsActive() || !a.Schedulable {
 		return false

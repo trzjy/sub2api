@@ -395,6 +395,77 @@ describe('AccountUsageCell Devin 订阅式用量展示', () => {
     expect(bar(wrapper, weeklyLabel).attributes('data-exhausted')).toBe('true')
   })
 
+  it('上游未返回 weekly 百分比时，用 failed_precondition 归因补全每周耗尽窗口', async () => {
+    const { wrapper } = mountDevin({
+      account: {
+        devin_quota_exhausted: true,
+        devin_quota_exhausted_window: 'weekly',
+        devin_quota_exhausted_at: 1794759821,
+        devin_quota_exhausted_message: 'Your weekly usage quota has been exhausted.'
+      },
+      batchedUsage: {
+        devin_usage: {
+          daily_remaining_percent: 100,
+          weekly_reset_at: '2026-11-29T16:00:00+08:00'
+        }
+      }
+    })
+    await flushPromises()
+
+    // 每日窗口正常来自快照；每周窗口由上游耗尽信号补全。
+    expect(bar(wrapper, dailyLabel).attributes('data-utilization')).toBe('0')
+    expect(bar(wrapper, dailyLabel).attributes('data-exhausted')).toBe('false')
+    expect(bar(wrapper, weeklyLabel).exists()).toBe(true)
+    expect(bar(wrapper, weeklyLabel).attributes('data-utilization')).toBe('100')
+    expect(bar(wrapper, weeklyLabel).attributes('data-remaining')).toBe('0')
+    expect(bar(wrapper, weeklyLabel).attributes('data-exhausted')).toBe('true')
+    expect(bar(wrapper, weeklyLabel).attributes('data-reset')).toBe('2026-11-29T16:00:00+08:00')
+
+    const banner = wrapper.get('[data-test="devin-quota-exhausted"]').text()
+    expect(banner).toContain(weeklyLabel)
+    expect(banner).not.toContain(dailyLabel)
+    const detail = wrapper.get('[data-test="devin-quota-exhausted-detail"]').text()
+    expect(detail).toContain('Your weekly usage quota has been exhausted.')
+    expect(detail).toContain('admin.accounts.usageWindow.quotaExhaustedDetail')
+  })
+
+  it('快照给出 weekly 百分比时优先于旧 marker，不误报耗尽', async () => {
+    const { wrapper } = mountDevin({
+      account: {
+        devin_quota_exhausted: true,
+        devin_quota_exhausted_window: 'weekly'
+      },
+      batchedUsage: {
+        devin_usage: {
+          daily_remaining_percent: 100,
+          weekly_remaining_percent: 50
+        }
+      }
+    })
+    await flushPromises()
+
+    expect(bar(wrapper, weeklyLabel).attributes('data-utilization')).toBe('50')
+    expect(bar(wrapper, weeklyLabel).attributes('data-exhausted')).toBe('false')
+    expect(wrapper.find('[data-test="devin-quota-exhausted"]').exists()).toBe(false)
+  })
+
+  it('旧后端未投影归因字段时仍能从 reason JSON 读出 weekly', async () => {
+    const { wrapper } = mountDevin({
+      account: {
+        temp_unschedulable_reason: JSON.stringify({
+          until_unix: 1,
+          matched_keyword: 'devin_upstream_quota_exhausted',
+          quota_window: 'weekly'
+        })
+      },
+      batchedUsage: { devin_usage: { daily_remaining_percent: 80 } }
+    })
+    await flushPromises()
+
+    expect(bar(wrapper, weeklyLabel).attributes('data-exhausted')).toBe('true')
+    expect(wrapper.get('[data-test="devin-quota-exhausted"]').text()).toContain(weeklyLabel)
+  })
+
   it('手动刷新令牌变化时重新请求批量用量', async () => {
     const { wrapper, requestBatchedUsage } = mountDevin({
       manualRefreshToken: 1,

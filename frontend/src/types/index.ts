@@ -1441,6 +1441,11 @@ export interface Account {
   // 专指 Devin 因上游额度耗尽被持续停调。与本地 schedulable 是两个概念：
   // 为真时即使 status=active、schedulable=true，账号也不参与调度。
   devin_quota_exhausted?: boolean
+  // 上游额度耗尽的窗口归因（daily/weekly），来自真实对话流 failed_precondition 文案；
+  // GetUserStatus 不返回 weekly 剩余百分比，管理端靠此字段补全每周耗尽状态。
+  devin_quota_exhausted_window?: string
+  devin_quota_exhausted_at?: number
+  devin_quota_exhausted_message?: string
 
   // Session window fields (5-hour window)
   session_window_start: string | null

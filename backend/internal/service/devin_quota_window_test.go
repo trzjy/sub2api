@@ -1,0 +1,63 @@
+package service
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+// Devin GetUserStatus 不返回 weekly 剩余百分比，窗口归因必须来自真实对话流错误。
+func TestDevinQuotaExhaustedWindow(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "weekly",
+			body: `{"error":{"code":"failed_precondition","message":"Your weekly usage quota has been exhausted. Visit https://app.devin.ai/settings/usage"}}`,
+			want: "weekly",
+		},
+		{
+			name: "daily",
+			body: `{"error":{"code":"failed_precondition","message":"Your daily usage quota has been exhausted."}}`,
+			want: "daily",
+		},
+		{
+			name: "unqualified",
+			body: `{"error":{"code":"failed_precondition","message":"Your usage quota has been exhausted."}}`,
+			want: "",
+		},
+		{
+			name: "non quota error",
+			body: `{"error":{"code":"other","message":"weekly maintenance"}}`,
+			want: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, devinQuotaExhaustedWindow([]byte(tc.body)))
+		})
+	}
+}
+
+func TestAccountDevinQuotaExhaustedInfo(t *testing.T) {
+	account := &Account{
+		Platform: PlatformDevin,
+		TempUnschedulableReason: `{"until_unix":1,"triggered_at_unix":1700000000,` +
+			`"matched_keyword":"devin_upstream_quota_exhausted",` +
+			`"error_message":"Your weekly usage quota has been exhausted.","quota_window":"weekly"}`,
+	}
+	window, at, message := account.DevinQuotaExhaustedInfo()
+	require.Equal(t, "weekly", window)
+	require.Equal(t, int64(1700000000), at)
+	require.Contains(t, message, "weekly usage quota has been exhausted")
+
+	// 非 Devin 或无 marker 时不得返回任何归因。
+	other := *account
+	other.Platform = PlatformOpenAI
+	window, at, message = other.DevinQuotaExhaustedInfo()
+	require.Empty(t, window)
+	require.Zero(t, at)
+	require.Empty(t, message)
+}

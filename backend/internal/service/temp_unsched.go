@@ -13,6 +13,9 @@ type TempUnschedState struct {
 	MatchedKeyword       string `json:"matched_keyword"`                  // 匹配的关键词
 	RuleIndex            int    `json:"rule_index"`                       // 触发的规则索引
 	ErrorMessage         string `json:"error_message"`                    // 错误消息
+	// QuotaWindow 是上游额度耗尽的窗口归因（daily/weekly）。Devin 的 GetUserStatus
+	// 不返回 weekly 剩余百分比，只有真实对话流的 failed_precondition 能区分窗口。
+	QuotaWindow          string `json:"quota_window,omitempty"`
 	TriggerCount         int64  `json:"trigger_count,omitempty"`          // 本次触发累计命中次数
 	TriggerThreshold     int    `json:"trigger_threshold,omitempty"`      // 触发阈值
 	TriggerWindowMinutes int    `json:"trigger_window_minutes,omitempty"` // 计数窗口（分钟）

@@ -958,7 +958,8 @@ export default {
         queryFailed: '查询失败：{reason}',
         fetchedAt: '获取于 {time}',
         stale: '数据已过期',
-        costUnavailable: '本站费用折算不可用'
+        costUnavailable: '本站费用折算不可用',
+        quotaExhaustedDetail: '耗尽信号：{message}（{time}）'
       },
       tokenHarbor: {
         rateLimitedPrefix: '限流至',

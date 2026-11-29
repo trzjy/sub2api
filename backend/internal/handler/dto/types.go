@@ -320,6 +320,11 @@ type Account struct {
 	// Schedulable 是两个概念：本字段为真时账号实际不参与调度，即使
 	// status=active 且 schedulable=true。唯一解除路径是恢复探针真实成功。
 	DevinQuotaExhausted bool `json:"devin_quota_exhausted,omitempty"`
+	// DevinQuotaExhaustedWindow 是上游额度耗尽的窗口归因（daily/weekly），
+	// 来自真实对话流 failed_precondition 的 error.message，不是从 GetUserStatus 百分比推算。
+	DevinQuotaExhaustedWindow   string `json:"devin_quota_exhausted_window,omitempty"`
+	DevinQuotaExhaustedAt       int64  `json:"devin_quota_exhausted_at,omitempty"`
+	DevinQuotaExhaustedMessage  string `json:"devin_quota_exhausted_message,omitempty"`
 
 	SessionWindowStart  *time.Time `json:"session_window_start"`
 	SessionWindowEnd    *time.Time `json:"session_window_end"`
@@ -501,6 +506,11 @@ type AccountListItem struct {
 	// Schedulable 是两个概念：本字段为真时账号实际不参与调度，即使
 	// status=active 且 schedulable=true。唯一解除路径是恢复探针真实成功。
 	DevinQuotaExhausted bool `json:"devin_quota_exhausted,omitempty"`
+	// DevinQuotaExhaustedWindow 是上游额度耗尽的窗口归因（daily/weekly），
+	// 来自真实对话流 failed_precondition 的 error.message，不是从 GetUserStatus 百分比推算。
+	DevinQuotaExhaustedWindow   string `json:"devin_quota_exhausted_window,omitempty"`
+	DevinQuotaExhaustedAt       int64  `json:"devin_quota_exhausted_at,omitempty"`
+	DevinQuotaExhaustedMessage  string `json:"devin_quota_exhausted_message,omitempty"`
 
 	SessionWindowStart  *time.Time `json:"session_window_start"`
 	SessionWindowEnd    *time.Time `json:"session_window_end"`

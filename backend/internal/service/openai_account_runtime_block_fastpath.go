@@ -111,6 +111,27 @@ func isDevinUpstreamQuotaExhausted(account *Account, body []byte) bool {
 	return code == "failed_precondition" && strings.Contains(msg, "quota has been exhausted")
 }
 
+// devinQuotaExhaustedWindow 从上游结构化错误里提取耗尽的窗口名。
+// GetUserStatus 不返回 weekly 剩余百分比（实测 billing block 只有 field 14/17/18），
+// 真实对话流 trailer 的 error.message 是区分 daily/weekly 的唯一权威来源。
+func devinQuotaExhaustedWindow(body []byte) string {
+	code := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "error.code").String()))
+	if code != "failed_precondition" {
+		return ""
+	}
+	msg := strings.ToLower(gjson.GetBytes(body, "error.message").String())
+	if !strings.Contains(msg, "quota has been exhausted") {
+		return ""
+	}
+	if strings.Contains(msg, "weekly") {
+		return "weekly"
+	}
+	if strings.Contains(msg, "daily") {
+		return "daily"
+	}
+	return ""
+}
+
 // devinQuotaExhaustedProbeWindowUntil 返回额度耗尽停调的**探测重试窗口**，不是恢复时长。
 // Devin 额度是否恢复完全由 AccountHealthRecoveryProbeService 的真实对话探针判定：
 // 探针成功即提前解除停调；探针失败则本轮补探结束后按 5 分钟额度档再次探测。
@@ -122,18 +143,24 @@ func devinQuotaExhaustedProbeWindowUntil(now time.Time) time.Time {
 // parkDevinQuotaExhausted 把 Devin 额度耗尽账号写入停调。
 // 停调窗口只是下一次探测的时间点，恢复完全由 AccountHealthRecoveryProbeService
 // 的真实对话探针判定（探针成功即解除）。调用方负责决定是否同时 failover。
-func (s *OpenAIGatewayService) parkDevinQuotaExhausted(ctx context.Context, account *Account) {
+func (s *OpenAIGatewayService) parkDevinQuotaExhausted(ctx context.Context, account *Account, body []byte) {
 	if s == nil || account == nil || s.accountRepo == nil {
 		return
 	}
 	now := time.Now()
 	until := devinQuotaExhaustedProbeWindowUntil(now)
+	// 保留上游真实文案与窗口归因，不再写死 "daily"。
+	message := strings.TrimSpace(gjson.GetBytes(body, "error.message").String())
+	if len(message) > 200 {
+		message = message[:200]
+	}
 	state := TempUnschedState{
 		UntilUnix:       until.Unix(),
 		TriggeredAtUnix: now.Unix(),
 		StatusCode:      http.StatusOK,
 		MatchedKeyword:  devinUpstreamQuotaExhaustedMarker,
-		ErrorMessage:    "devin upstream daily usage quota exhausted",
+		ErrorMessage:    message,
+		QuotaWindow:     devinQuotaExhaustedWindow(body),
 	}
 	payload, err := json.Marshal(state)
 	if err != nil {
@@ -186,7 +213,7 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 	stateCtx, cancel := openAIAccountStateContext(ctx)
 	defer cancel()
 	if isDevinUpstreamQuotaExhausted(account, responseBody) {
-		s.parkDevinQuotaExhausted(stateCtx, account)
+		s.parkDevinQuotaExhausted(stateCtx, account, responseBody)
 		return true
 	}
 	if account != nil && account.Platform == PlatformOpenAI && isOpenAIHTTPUpstreamAccessStateError(statusCode, "", responseBody) {

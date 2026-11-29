@@ -518,12 +518,12 @@
             <span class="text-[10px] text-gray-500 dark:text-gray-400">{{ devinBalance }}</span>
           </div>
 
-          <!-- 额度耗尽只由最新窗口快照判定；marker 仅在无窗口数据时作为兜底证据 -->
+          <!-- 耗尽窗口由可信快照或上游 failed_precondition 归因决定 -->
           <div
             v-if="devinQuotaExhausted"
             data-test="devin-quota-exhausted"
             class="inline-flex flex-wrap items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300"
-            :title="t('admin.accounts.usageWindow.upstreamQuotaExhaustedHint')"
+            :title="devinQuotaExhaustedMessage || t('admin.accounts.usageWindow.upstreamQuotaExhaustedHint')"
           >
             <span class="inline-block h-1.5 w-1.5 rounded-full bg-red-500" />
             {{ t('admin.accounts.usageWindow.upstreamQuotaExhausted') }}
@@ -531,6 +531,14 @@
               · {{ t('admin.accounts.usageWindow.exhaustedWindows', { windows: devinExhaustedWindows.join('、') }) }}
             </span>
             <span v-else>· {{ t('admin.accounts.usageWindow.windowDataUnavailable') }}</span>
+          </div>
+          <div
+            v-if="devinQuotaExhausted && devinQuotaExhaustedMessage"
+            data-test="devin-quota-exhausted-detail"
+            class="truncate text-[10px] text-red-600 dark:text-red-400"
+            :title="devinQuotaExhaustedMessage"
+          >
+            {{ t('admin.accounts.usageWindow.quotaExhaustedDetail', { message: devinQuotaExhaustedMessage, time: devinQuotaExhaustedAtLabel || '' }) }}
           </div>
 
           <UsageProgressBar
@@ -1547,9 +1555,11 @@ const aiCreditsDisplay = computed(() => {
 // ===== Muse 三窗口额度（后端透传 usageInfo.muse_usage） =====
 const museUsage = computed(() => usageInfo.value?.muse_usage ?? null)
 
-// ===== Devin 用量：窗口快照是额度权威，marker 只表示停调状态 =====
-// 上游 GetUserStatus 的 billing block 字段 #1.13.14/15/17/18 是 daily/weekly
-// 剩余百分比与重置时间（不是 5h/7d）。DTO 保留上游原值，只有展示层翻译。
+// ===== Devin 用量：窗口快照优先，缺失窗口用上游耗尽信号补全 =====
+// 上游 GetUserStatus 的 billing block 实测只有 field 14（daily 剩余百分比）、
+// 17/18（daily/weekly 重置时间），**没有 field 15（weekly 剩余百分比）**。
+// 因此 weekly 耗尽状态来自真实对话流 failed_precondition 的窗口归因；
+// 一旦快照给出 weekly 百分比，就以快照为准（不让旧 marker 覆盖新数据）。
 const devinUsage = computed(() => usageInfo.value?.devin_usage ?? null)
 const devinPlan = computed(() => devinUsage.value?.plan || '')
 const devinBalance = computed(() => {
@@ -1574,6 +1584,32 @@ const devinQuotaMarker = computed(
     (props.account.devin_quota_exhausted === true ||
       hasDevinQuotaMarker(props.account.temp_unschedulable_reason))
 )
+// 旧后端快照未带归因字段时，从 reason JSON 里读 quota_window（与 marker 同一来源）。
+const devinQuotaWindow = computed(() => {
+  if (props.account.devin_quota_exhausted_window) return props.account.devin_quota_exhausted_window
+  const reason = props.account.temp_unschedulable_reason
+  if (!reason || !hasDevinQuotaMarker(reason)) return ''
+  try {
+    return (JSON.parse(reason) as { quota_window?: string }).quota_window || ''
+  } catch {
+    return ''
+  }
+})
+const devinDailyMarkerExhausted = computed(
+  () => devinQuotaMarker.value && devinQuotaWindow.value === 'daily'
+)
+const devinWeeklyMarkerExhausted = computed(
+  () => devinQuotaMarker.value && devinQuotaWindow.value === 'weekly'
+)
+const devinQuotaExhaustedAtLabel = computed(() => {
+  const at = props.account.devin_quota_exhausted_at
+  if (!at) return null
+  const time = new Date(at * 1000)
+  return Number.isFinite(time.getTime()) ? time.toLocaleString() : null
+})
+const devinQuotaExhaustedMessage = computed(
+  () => props.account.devin_quota_exhausted_message?.trim() || null
+)
 
 // 后端下发「剩余百分比」；utilization 为 0–100 已用百分数（共享组件契约）。
 // 缺失（undefined / 非有限数）不构造进度条，模板显示「窗口数据未获取」，
@@ -1583,6 +1619,8 @@ interface DevinWindowBar {
   remainingPercent: number
   resetsAt: string | null
   exhausted: boolean
+  /** 来自上游 failed_precondition 归因，不依赖 GetUserStatus 快照新鲜度 */
+  fromMarker: boolean
 }
 function devinWindowBar(
   remainingPercent: number | undefined,
@@ -1594,16 +1632,42 @@ function devinWindowBar(
     utilization: Math.min(100, Math.max(0, 100 - remaining)),
     remainingPercent: remaining,
     resetsAt: resetsAt ?? null,
-    exhausted: remaining <= 0
+    exhausted: remaining <= 0,
+    fromMarker: false
+  }
+}
+// GetUserStatus 不返回 weekly 剩余百分比时，用上游真实耗尽信号构造窗口条。
+// 一旦快照给出百分比就走快照分支，marker 不覆盖。
+function devinMarkerBar(resetsAt: string | null | undefined): DevinWindowBar {
+  return {
+    utilization: 100,
+    remainingPercent: 0,
+    resetsAt: resetsAt ?? null,
+    exhausted: true,
+    fromMarker: true
   }
 }
 
-const devinDailyBar = computed(() =>
-  devinWindowBar(devinUsage.value?.daily_remaining_percent, devinUsage.value?.daily_reset_at)
-)
-const devinWeeklyBar = computed(() =>
-  devinWindowBar(devinUsage.value?.weekly_remaining_percent, devinUsage.value?.weekly_reset_at)
-)
+const devinDailyBar = computed(() => {
+  const fromSnapshot = devinWindowBar(
+    devinUsage.value?.daily_remaining_percent,
+    devinUsage.value?.daily_reset_at
+  )
+  if (fromSnapshot) return fromSnapshot
+  return devinDailyMarkerExhausted.value
+    ? devinMarkerBar(devinUsage.value?.daily_reset_at)
+    : null
+})
+const devinWeeklyBar = computed(() => {
+  const fromSnapshot = devinWindowBar(
+    devinUsage.value?.weekly_remaining_percent,
+    devinUsage.value?.weekly_reset_at
+  )
+  if (fromSnapshot) return fromSnapshot
+  return devinWeeklyMarkerExhausted.value
+    ? devinMarkerBar(devinUsage.value?.weekly_reset_at)
+    : null
+})
 const devinHasWindowSnapshot = computed(() => Boolean(devinDailyBar.value || devinWeeklyBar.value))
 
 // 查询失败与「确实耗尽」分开：错误单独一行展示，窗口条置灰。
@@ -1650,14 +1714,20 @@ const devinDataStale = computed(() => {
 // 只有「新鲜且查询成功」的快照才能判定当前额度状态。
 // 过期或查询失败的历史快照（即使 remaining_percent=0）不能冒充当前已确认耗尽。
 const devinSnapshotTrustworthy = computed(() => !devinDataStale.value && !devinQueryError.value)
+// marker 归因的耗尽来自账号状态（有自己的时间戳），不受 usage 快照新鲜度影响；
+// 快照给出的耗尽仍必须来自可信快照。
 const devinDailyExhausted = computed(
-  () => devinSnapshotTrustworthy.value && (devinDailyBar.value?.exhausted ?? false)
+  () =>
+    (devinDailyBar.value?.exhausted ?? false) &&
+    (devinDailyBar.value?.fromMarker === true || devinSnapshotTrustworthy.value)
 )
 const devinWeeklyExhausted = computed(
-  () => devinSnapshotTrustworthy.value && (devinWeeklyBar.value?.exhausted ?? false)
+  () =>
+    (devinWeeklyBar.value?.exhausted ?? false) &&
+    (devinWeeklyBar.value?.fromMarker === true || devinSnapshotTrustworthy.value)
 )
 
-// 耗尽窗口名只来自可信的最新窗口快照，不再从 marker 猜「窗口未知」。
+// 耗尽窗口名来自快照或上游窗口归因，不再猜「窗口未知」。
 const devinExhaustedWindows = computed(() => {
   const windows: string[] = []
   if (devinDailyExhausted.value) windows.push(t('admin.accounts.usageWindow.windows.daily'))
@@ -1665,11 +1735,10 @@ const devinExhaustedWindows = computed(() => {
   return windows
 })
 // 有可信快照时快照说了算；没有快照时 marker 是唯一证据。
-// 过期/查询失败时直接否决额度耗尽结论，仅保留错误与过期状态。
+// 过期/查询失败时否决快照推导的耗尽，但保留 marker 归因的窗口耗尽。
 const devinQuotaExhausted = computed(() => {
-  if (!devinSnapshotTrustworthy.value) return false
   if (devinExhaustedWindows.value.length > 0) return true
-  if (devinHasWindowSnapshot.value) return false
+  if (!devinSnapshotTrustworthy.value || devinHasWindowSnapshot.value) return false
   return devinQuotaMarker.value
 })
 
