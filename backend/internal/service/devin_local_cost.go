@@ -48,13 +48,20 @@ func (t devinPriceTable) lookup(model string) (devinPrice, bool) {
 	return p, ok
 }
 
-// DevinLocalCost 是我们网关按官方单价 × 本网关 token 折算出的用量费用。
+// DevinLocalCost 是单个窗口内我们网关按官方单价 × 本网关 token 折算出的用量费用。
 type DevinLocalCost struct {
 	WindowStart    time.Time `json:"window_start"`
 	WindowEnd      time.Time `json:"window_end"`
 	USD            float64   `json:"usd"`
 	PricedModels   []string  `json:"priced_models"`
 	UnpricedModels []string  `json:"unpriced_models"`
+}
+
+// DevinLocalCostWindows 按上游用量窗口分别给出折算，口径与 Daily/Weekly 一致：
+// Daily 用 DailyResetAt 往前 24h，Weekly 用 WeeklyResetAt 往前 7d，均截至当前。
+type DevinLocalCostWindows struct {
+	Daily  *DevinLocalCost `json:"daily,omitempty"`
+	Weekly *DevinLocalCost `json:"weekly,omitempty"`
 }
 
 // devinLocalCostForStats 是纯计算函数：按 priceLookup 给出的官方单价把各模型 token 折算成费用。
@@ -87,11 +94,29 @@ type upstreamModelStatsProvider interface {
 	GetModelStatsWithFiltersBySource(ctx context.Context, startTime, endTime time.Time, userID, apiKeyID, accountID, groupID int64, requestType *int16, stream *bool, billingType *int8, source string) ([]usagestats.ModelStat, error)
 }
 
-// computeDevinLocalCost 查询本网关在统计窗口内的 token 用量并按官方单价折算费用。
-// 统计按日志的 upstream_model 维度聚合，返回的模型名即 upstream 真名（SQL 侧
-// COALESCE 到 model），直接用于计价，不再经过账号 model_mapping 重映射。
-// 任何失败都返回 error，由调用方经 UsageInfo.Error 通道对外暴露（失败关闭）。
-func (s *AccountUsageService) computeDevinLocalCost(ctx context.Context, account *Account, status *DevinAccountStatus) (*DevinLocalCost, error) {
+// devinLocalCostForWindow 按给定窗口起点/终点查询本网关 upstream 维度用量并折算。
+func (s *AccountUsageService) devinLocalCostForWindow(
+	ctx context.Context,
+	provider upstreamModelStatsProvider,
+	accountID int64,
+	windowStart, windowEnd time.Time,
+) (*DevinLocalCost, error) {
+	stats, err := provider.GetModelStatsWithFiltersBySource(ctx, windowStart, windowEnd, 0, 0, accountID, 0, nil, nil, nil, "upstream")
+	if err != nil {
+		return nil, fmt.Errorf("query upstream model stats: %w", err)
+	}
+	// stats 中的 Model 已是日志的 upstream_model，直接查表计价即可；
+	// 不得再经 account.GetMappedModel 映射，否则会按 requested 名算错价。
+	result := devinLocalCostForStats(stats, devinLocalPrices.lookup)
+	result.WindowStart = windowStart
+	result.WindowEnd = windowEnd
+	return result, nil
+}
+
+// computeDevinLocalCost 按 Daily / Weekly 两个窗口分别折算本站用量费用，
+// 口径与用量展示一致（DailyResetAt-24h、WeeklyResetAt-7d，截至当前）。
+// 任一窗口查询失败即返回 error，由调用方经 UsageInfo.Error 通道暴露（失败关闭）。
+func (s *AccountUsageService) computeDevinLocalCost(ctx context.Context, account *Account, status *DevinAccountStatus) (*DevinLocalCostWindows, error) {
 	if s == nil || s.usageLogRepo == nil || account == nil {
 		return nil, fmt.Errorf("usage repository or account unavailable")
 	}
@@ -101,23 +126,24 @@ func (s *AccountUsageService) computeDevinLocalCost(ctx context.Context, account
 	}
 
 	now := time.Now().UTC()
-	windowEnd := now
-	// 窗口起点：优先用官方 DailyResetAt 减 24h；缺失时退化为 now-24h。
-	// 注意只在缺失分支算一次 -24h，禁止对 now 双重减 24h（否则窗口变 48h）。
-	windowStart := now.Add(-24 * time.Hour)
+	// 窗口起点优先用官方重置时间倒推；缺失时退化为 now 减窗口长度。
+	// 只在缺失分支算一次，禁止对 now 双重减（否则窗口长度翻倍）。
+	dailyStart := now.Add(-24 * time.Hour)
 	if status != nil && status.DailyResetAt != nil {
-		windowStart = status.DailyResetAt.Add(-24 * time.Hour)
+		dailyStart = status.DailyResetAt.Add(-24 * time.Hour)
+	}
+	weeklyStart := now.Add(-7 * 24 * time.Hour)
+	if status != nil && status.WeeklyResetAt != nil {
+		weeklyStart = status.WeeklyResetAt.Add(-7 * 24 * time.Hour)
 	}
 
-	stats, err := provider.GetModelStatsWithFiltersBySource(ctx, windowStart, windowEnd, 0, 0, account.ID, 0, nil, nil, nil, "upstream")
+	daily, err := s.devinLocalCostForWindow(ctx, provider, account.ID, dailyStart, now)
 	if err != nil {
-		return nil, fmt.Errorf("query upstream model stats: %w", err)
+		return nil, err
 	}
-
-	// stats 中的 Model 已是日志的 upstream_model，直接查表计价即可；
-	// 不得再经 account.GetMappedModel 映射，否则会按 requested 名算错价。
-	result := devinLocalCostForStats(stats, devinLocalPrices.lookup)
-	result.WindowStart = windowStart
-	result.WindowEnd = windowEnd
-	return result, nil
+	weekly, err := s.devinLocalCostForWindow(ctx, provider, account.ID, weeklyStart, now)
+	if err != nil {
+		return nil, err
+	}
+	return &DevinLocalCostWindows{Daily: daily, Weekly: weekly}, nil
 }

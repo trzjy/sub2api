@@ -424,9 +424,8 @@ describe('AccountUsageCell Devin 订阅式用量展示', () => {
     const banner = wrapper.get('[data-test="devin-quota-exhausted"]').text()
     expect(banner).toContain(weeklyLabel)
     expect(banner).not.toContain(dailyLabel)
-    const detail = wrapper.get('[data-test="devin-quota-exhausted-detail"]').text()
-    expect(detail).toContain('Your weekly usage quota has been exhausted.')
-    expect(detail).toContain('admin.accounts.usageWindow.quotaExhaustedDetail')
+    // 上游错误原文不再单独展示；额度耗尽状态与耗尽窗口已由横幅与进度条表达。
+    expect(wrapper.find('[data-test="devin-quota-exhausted-detail"]').exists()).toBe(false)
   })
 
   it('快照给出 weekly 百分比时优先于旧 marker，不误报耗尽', async () => {
@@ -533,25 +532,58 @@ describe('AccountUsageCell Devin 订阅式用量展示', () => {
     expect(getUsage).not.toHaveBeenCalled()
   })
 
-  it('本站折算费用仍复用既有展示', async () => {
+  it('本站折算按每日/每周窗口分别展示，口径与用量窗口一致', async () => {
     const { wrapper } = mountDevin({
       batchedUsage: {
         devin_usage: {
           plan: 'pro',
           local_cost: {
-            window_start: '2026-11-17T00:00:00Z',
-            window_end: '2026-11-17T23:59:59Z',
-            usd: 0.0112665,
-            priced_models: ['gemini-4-hydrogen-xhigh'],
-            unpriced_models: ['unpriced-a']
+            daily: {
+              window_start: '2026-11-28T00:00:00Z',
+              window_end: '2026-11-29T00:00:00Z',
+              usd: 0.0112665,
+              priced_models: ['gemini-4-hydrogen-xhigh'],
+              unpriced_models: ['unpriced-a']
+            },
+            weekly: {
+              window_start: '2026-11-22T00:00:00Z',
+              window_end: '2026-11-29T00:00:00Z',
+              usd: 0.5,
+              priced_models: ['claude-5-fable-high'],
+              unpriced_models: null
+            }
           }
         }
       }
     })
     await flushPromises()
 
-    expect(wrapper.text()).toContain('本站折算 ≈ $0.0113')
-    expect(wrapper.text()).toContain('未定价')
-    expect(wrapper.text()).toContain('unpriced-a')
+    const dailyCost = wrapper.get('[data-test="devin-daily-cost"]').text()
+    const weeklyCost = wrapper.get('[data-test="devin-weekly-cost"]').text()
+    expect(dailyCost).toContain(dailyLabel)
+    expect(dailyCost).toContain('本站折算 ≈ $0.0113')
+    expect(dailyCost).toContain('unpriced-a')
+    expect(weeklyCost).toContain(weeklyLabel)
+    expect(weeklyCost).toContain('本站折算 ≈ $0.5000')
+    expect(weeklyCost).not.toContain('未定价')
+    expect(wrapper.get('[data-test="devin-daily-cost"]').attributes('title')).toContain('2026-11-28T00:00:00Z')
+    expect(wrapper.get('[data-test="devin-weekly-cost"]').attributes('title')).toContain('2026-11-22T00:00:00Z')
+  })
+
+  it('某窗口折算缺失时不渲染该行，不伪造 0', async () => {
+    const { wrapper } = mountDevin({
+      batchedUsage: {
+        devin_usage: {
+          local_cost: {
+            daily: { usd: 0.25, window_start: '2026-11-28T00:00:00Z', window_end: '2026-11-29T00:00:00Z' },
+            weekly: null
+          }
+        }
+      }
+    })
+    await flushPromises()
+
+    expect(wrapper.get('[data-test="devin-daily-cost"]').text()).toContain('本站折算 ≈ $0.2500')
+    expect(wrapper.find('[data-test="devin-weekly-cost"]').exists()).toBe(false)
   })
 })

@@ -523,7 +523,7 @@
             v-if="devinQuotaExhausted"
             data-test="devin-quota-exhausted"
             class="inline-flex flex-wrap items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300"
-            :title="devinQuotaExhaustedMessage || t('admin.accounts.usageWindow.upstreamQuotaExhaustedHint')"
+            :title="t('admin.accounts.usageWindow.upstreamQuotaExhaustedHint')"
           >
             <span class="inline-block h-1.5 w-1.5 rounded-full bg-red-500" />
             {{ t('admin.accounts.usageWindow.upstreamQuotaExhausted') }}
@@ -532,15 +532,6 @@
             </span>
             <span v-else>· {{ t('admin.accounts.usageWindow.windowDataUnavailable') }}</span>
           </div>
-          <div
-            v-if="devinQuotaExhausted && devinQuotaExhaustedMessage"
-            data-test="devin-quota-exhausted-detail"
-            class="truncate text-[10px] text-red-600 dark:text-red-400"
-            :title="devinQuotaExhaustedMessage"
-          >
-            {{ t('admin.accounts.usageWindow.quotaExhaustedDetail', { message: devinQuotaExhaustedMessage, time: devinQuotaExhaustedAtLabel || '' }) }}
-          </div>
-
           <UsageProgressBar
             v-if="devinDailyBar"
             :label="t('admin.accounts.usageWindow.windows.daily')"
@@ -555,6 +546,14 @@
           />
           <div v-else data-test="devin-daily-unavailable" class="text-[10px] text-gray-400">
             {{ t('admin.accounts.usageWindow.windowDataUnavailable') }} · {{ t('admin.accounts.usageWindow.windows.daily') }}
+          </div>
+          <div
+            v-if="devinDailyCost"
+            data-test="devin-daily-cost"
+            class="text-[10px] text-gray-500 dark:text-gray-400"
+            :title="devinDailyCost.title"
+          >
+            {{ t('admin.accounts.usageWindow.windows.daily') }} · {{ devinDailyCost.text }}{{ devinDailyCost.unpricedText }}
           </div>
 
           <UsageProgressBar
@@ -571,6 +570,14 @@
           <div v-else data-test="devin-weekly-unavailable" class="text-[10px] text-gray-400">
             {{ t('admin.accounts.usageWindow.windowDataUnavailable') }} · {{ t('admin.accounts.usageWindow.windows.weekly') }}
           </div>
+          <div
+            v-if="devinWeeklyCost"
+            data-test="devin-weekly-cost"
+            class="text-[10px] text-gray-500 dark:text-gray-400"
+            :title="devinWeeklyCost.title"
+          >
+            {{ t('admin.accounts.usageWindow.windows.weekly') }} · {{ devinWeeklyCost.text }}{{ devinWeeklyCost.unpricedText }}
+          </div>
 
           <div
             v-if="devinFetchedAtLabel"
@@ -584,13 +591,6 @@
             </span>
           </div>
 
-          <div
-            v-if="devinLocalCost"
-            class="text-[10px] text-gray-500 dark:text-gray-400"
-            :title="devinLocalCost.title"
-          >
-            {{ devinLocalCost.text }}{{ devinLocalCost.unpricedText }}
-          </div>
         </template>
         <div v-else class="text-xs text-gray-400">-</div>
 
@@ -1601,16 +1601,6 @@ const devinDailyMarkerExhausted = computed(
 const devinWeeklyMarkerExhausted = computed(
   () => devinQuotaMarker.value && devinQuotaWindow.value === 'weekly'
 )
-const devinQuotaExhaustedAtLabel = computed(() => {
-  const at = props.account.devin_quota_exhausted_at
-  if (!at) return null
-  const time = new Date(at * 1000)
-  return Number.isFinite(time.getTime()) ? time.toLocaleString() : null
-})
-const devinQuotaExhaustedMessage = computed(
-  () => props.account.devin_quota_exhausted_message?.trim() || null
-)
-
 // 后端下发「剩余百分比」；utilization 为 0–100 已用百分数（共享组件契约）。
 // 缺失（undefined / 非有限数）不构造进度条，模板显示「窗口数据未获取」，
 // 绝不把缺失数据渲染成 0% 或 100%。
@@ -1744,8 +1734,15 @@ const devinQuotaExhausted = computed(() => {
 
 // 本站折算费用：官方单价 × 本网关记录 token（后端 devin_usage.local_cost 透传）。
 // 仅当 usd 为有限数时渲染；unpriced_models 非空时追加名单并在 title 说明未定价模型不计入。
-const devinLocalCost = computed(() => {
-  const cost = devinUsage.value?.local_cost
+// 本站折算费用：按 Daily/Weekly 窗口分别折算，口径与对应进度条一致。
+// 某个窗口无有效 usd 时不渲染该行，不伪装成 0。
+function devinCostDisplay(cost: {
+  window_start?: string
+  window_end?: string
+  usd?: number
+  priced_models?: string[] | null
+  unpriced_models?: string[] | null
+} | null | undefined) {
   if (!cost || typeof cost.usd !== 'number' || !Number.isFinite(cost.usd)) return null
   const unpriced = cost.unpriced_models ?? []
   const hasUnpriced = unpriced.length > 0
@@ -1756,7 +1753,9 @@ const devinLocalCost = computed(() => {
     unpricedText: hasUnpriced ? `（未定价: ${unpriced.join('、')}）` : '',
     title: `官方单价 × 本网关记录 token（窗口：${windowStart} → ${windowEnd}）${hasUnpriced ? '；未定价模型不计入' : ''}`
   }
-})
+}
+const devinDailyCost = computed(() => devinCostDisplay(devinUsage.value?.local_cost?.daily))
+const devinWeeklyCost = computed(() => devinCostDisplay(devinUsage.value?.local_cost?.weekly))
 
 // ===== CodeBuddy 积分额度（后端周期探测写入 account.Extra） =====
 // 解析逻辑抽到 @/utils/codebuddyCredit：影子行的「母账号余额」指示（AccountsView，方案 N6）

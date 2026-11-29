@@ -141,15 +141,17 @@ func TestDevinLocalCostUsesUpstreamModel(t *testing.T) {
 	require.Equal(t, int64(123), stub.gotAcctID)
 
 	// 计价用 upstream 返回的模型名，而非被映射后的 requested 名。
-	require.Equal(t, []string{"claude-5-fable-high"}, lc.PricedModels)
-	require.InDelta(t, 10.0, lc.USD, 1e-9) // 若误按 gemini 价则为 1.5
+	require.NotNil(t, lc.Daily)
+	require.NotNil(t, lc.Weekly)
+	require.Equal(t, []string{"claude-5-fable-high"}, lc.Daily.PricedModels)
+	require.InDelta(t, 10.0, lc.Daily.USD, 1e-9) // 若误按 gemini 价则为 1.5
 
-	// 窗口：起点 = reset-24h，终点 = now（不是 reset），且传给 repo 的窗口与结果一致。
-	require.Equal(t, reset.Add(-24*time.Hour), lc.WindowStart)
-	require.False(t, lc.WindowEnd.Before(beforeCall.Add(-time.Minute)), "windowEnd must be ~now, not reset")
-	require.False(t, lc.WindowEnd.After(time.Now().UTC().Add(time.Minute)))
-	require.Equal(t, lc.WindowStart, stub.gotStart)
-	require.Equal(t, lc.WindowEnd, stub.gotEnd)
+	// Daily 窗口：起点 = reset-24h，终点 = now（不是 reset）。
+	require.Equal(t, reset.Add(-24*time.Hour), lc.Daily.WindowStart)
+	require.False(t, lc.Daily.WindowEnd.Before(beforeCall.Add(-time.Minute)), "windowEnd must be ~now, not reset")
+	require.False(t, lc.Daily.WindowEnd.After(time.Now().UTC().Add(time.Minute)))
+	// Weekly 窗口独立按 7d 倒推（本用例未给 WeeklyResetAt，退化为 now-7d）。
+	require.InDelta(t, float64(7*24*time.Hour), float64(lc.Weekly.WindowEnd.Sub(lc.Weekly.WindowStart)), float64(time.Minute))
 }
 
 // TestDevinLocalCostQueryErrorPropagates 验证 r22 must_fix #2：
@@ -177,11 +179,32 @@ func TestDevinLocalCostWindowWithoutDailyReset(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, lc)
 
-	// 跨度 ≈ 24h（双重减 24h 会变成 48h）。
-	require.InDelta(t, float64(24*time.Hour), float64(lc.WindowEnd.Sub(lc.WindowStart)), float64(time.Second))
+	// Daily 跨度 ≈ 24h（双重减 24h 会变成 48h）。
+	require.InDelta(t, float64(24*time.Hour), float64(lc.Daily.WindowEnd.Sub(lc.Daily.WindowStart)), float64(time.Second))
 	// 起点不得早于“调用前 now-24h”一分钟以上，进一步排除多减一日。
-	require.False(t, lc.WindowStart.Before(before.Add(-time.Minute)),
-		"window start %s is more than a day before now", lc.WindowStart)
-	require.Equal(t, lc.WindowStart, stub.gotStart)
-	require.Equal(t, lc.WindowEnd, stub.gotEnd)
+	require.False(t, lc.Daily.WindowStart.Before(before.Add(-time.Minute)),
+		"window start %s is more than a day before now", lc.Daily.WindowStart)
+	// Weekly 跨度 ≈ 7d，与用量窗口口径一致。
+	require.InDelta(t, float64(7*24*time.Hour), float64(lc.Weekly.WindowEnd.Sub(lc.Weekly.WindowStart)), float64(time.Second))
+}
+
+// TestDevinLocalCostWeeklyWindowUsesWeeklyReset 验证 weekly 折算按 WeeklyResetAt-7d 倒推，
+// 与用量展示的每周窗口口径一致，而不是套用 Daily 的 24h。
+func TestDevinLocalCostWeeklyWindowUsesWeeklyReset(t *testing.T) {
+	stub := &devinUpstreamStatsStub{
+		stats: []usagestats.ModelStat{{Model: "claude-5-fable-high", InputTokens: 1_000}},
+	}
+	svc := &AccountUsageService{usageLogRepo: stub}
+	dailyReset := time.Date(2026, 11, 28, 16, 0, 0, 0, time.UTC)
+	weeklyReset := time.Date(2026, 11, 24, 16, 0, 0, 0, time.UTC)
+
+	lc, err := svc.computeDevinLocalCost(context.Background(), &Account{ID: 1}, &DevinAccountStatus{
+		DailyResetAt:  &dailyReset,
+		WeeklyResetAt: &weeklyReset,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, lc)
+	require.Equal(t, dailyReset.Add(-24*time.Hour), lc.Daily.WindowStart)
+	require.Equal(t, weeklyReset.Add(-7*24*time.Hour), lc.Weekly.WindowStart)
+	require.Equal(t, lc.Daily.WindowEnd, lc.Weekly.WindowEnd)
 }

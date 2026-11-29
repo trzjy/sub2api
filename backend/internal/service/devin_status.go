@@ -26,7 +26,7 @@ type DevinAccountStatus struct {
 	DailyResetAt           *time.Time      `json:"daily_reset_at,omitempty"`
 	WeeklyResetAt          *time.Time      `json:"weekly_reset_at,omitempty"`
 	FetchedAt              time.Time       `json:"fetched_at"`
-	LocalCost              *DevinLocalCost `json:"local_cost,omitempty"`
+	LocalCost              *DevinLocalCostWindows `json:"local_cost,omitempty"`
 }
 
 // DevinStatusClient 封装 GetUserStatus 查询。

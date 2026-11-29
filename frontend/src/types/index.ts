@@ -1776,14 +1776,23 @@ export interface AccountUsageInfo {
     daily_reset_at?: string | null
     weekly_reset_at?: string | null
     fetched_at?: string | null
-    // 本站折算费用：官方单价 × 本网关记录 token（后端 devin_usage.local_cost 透传）。
+    // 本站折算费用：按 Daily/Weekly 两个窗口分别给出（与用量窗口同口径）。
     local_cost?: {
-      window_start?: string
-      window_end?: string
-      usd?: number
-      priced_models?: string[] | null
-      unpriced_models?: string[] | null
-    }
+      daily?: {
+        window_start?: string
+        window_end?: string
+        usd?: number
+        priced_models?: string[] | null
+        unpriced_models?: string[] | null
+      } | null
+      weekly?: {
+        window_start?: string
+        window_end?: string
+        usd?: number
+        priced_models?: string[] | null
+        unpriced_models?: string[] | null
+      } | null
+    } | null
   } | null
 }
 

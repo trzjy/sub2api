@@ -2121,8 +2121,7 @@ export default {
         queryFailed: 'Query failed: {reason}',
         fetchedAt: 'Fetched at {time}',
         stale: 'Data stale',
-        costUnavailable: 'Local cost estimation unavailable',
-        quotaExhaustedDetail: 'Exhaustion signal: {message} ({time})'
+        costUnavailable: 'Local cost estimation unavailable'
       },
       tokenHarbor: {
         rateLimitedPrefix: 'Until',
