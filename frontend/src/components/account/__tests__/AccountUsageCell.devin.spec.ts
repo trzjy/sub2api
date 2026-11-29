@@ -227,13 +227,10 @@ describe('AccountUsageCell Devin 订阅式用量展示', () => {
 
     expect(bar(wrapper, dailyLabel).attributes('data-exhausted')).toBe('false')
     expect(bar(wrapper, weeklyLabel).attributes('data-exhausted')).toBe('true')
-    const banner = wrapper.get('[data-test="devin-quota-exhausted"]').text()
-    expect(banner).toContain('admin.accounts.usageWindow.exhaustedWindows')
-    expect(banner).toContain(weeklyLabel)
-    expect(banner).not.toContain(dailyLabel)
+    expect(wrapper.find('[data-test="devin-quota-exhausted"]').exists()).toBe(false)
   })
 
-  it('两个窗口都耗尽时同时指向每日与每周', async () => {
+  it('两个窗口都耗尽时在对应进度条显示耗尽状态', async () => {
     const { wrapper } = mountDevin({
       batchedUsage: {
         devin_usage: { daily_remaining_percent: 0, weekly_remaining_percent: 0 }
@@ -241,23 +238,19 @@ describe('AccountUsageCell Devin 订阅式用量展示', () => {
     })
     await flushPromises()
 
-    const banner = wrapper.get('[data-test="devin-quota-exhausted"]').text()
-    expect(banner).toContain(dailyLabel)
-    expect(banner).toContain(weeklyLabel)
+    expect(bar(wrapper, dailyLabel).attributes('data-exhausted')).toBe('true')
+    expect(bar(wrapper, weeklyLabel).attributes('data-exhausted')).toBe('true')
+    expect(wrapper.find('[data-test="devin-quota-exhausted"]').exists()).toBe(false)
   })
 
-  it('只有真实缺少窗口数据时才显示未知，并标出具体是哪个窗口', async () => {
+  it('耗尽 marker 没有窗口归因时不伪造窗口状态', async () => {
     const { wrapper } = mountDevin({
       account: { devin_quota_exhausted: true },
       batchedUsage: { devin_usage: { plan: 'pro' } }
     })
     await flushPromises()
 
-    expect(wrapper.find('[data-test="devin-quota-exhausted"]').exists()).toBe(true)
-    // 没有快照时 marker 是唯一证据，如实注明窗口数据未获取。
-    expect(wrapper.get('[data-test="devin-quota-exhausted"]').text()).toContain(
-      'admin.accounts.usageWindow.windowDataUnavailable'
-    )
+    expect(wrapper.find('[data-test="devin-quota-exhausted"]').exists()).toBe(false)
     expect(wrapper.get('[data-test="devin-daily-unavailable"]').text()).toContain(dailyLabel)
     expect(wrapper.get('[data-test="devin-weekly-unavailable"]').text()).toContain(weeklyLabel)
     expect(wrapper.findAll('.usage-bar').length).toBe(0)
@@ -390,9 +383,9 @@ describe('AccountUsageCell Devin 订阅式用量展示', () => {
     expect(wrapper.find('[data-test="devin-local-cost-error"]').exists()).toBe(false)
     expect(bar(wrapper, dailyLabel).attributes('data-stale')).toBe('false')
     expect(bar(wrapper, dailyLabel).attributes('data-remaining')).toBe('60')
-    // weekly 确实耗尽，仍按具体窗口如实提示，不因费用失败被吞掉。
-    expect(wrapper.get('[data-test="devin-quota-exhausted"]').text()).toContain(weeklyLabel)
+    // weekly 确实耗尽，仍在对应窗口条展示，不因费用失败被吞掉。
     expect(bar(wrapper, weeklyLabel).attributes('data-exhausted')).toBe('true')
+    expect(wrapper.find('[data-test="devin-quota-exhausted"]').exists()).toBe(false)
   })
 
   it('上游未返回 weekly 百分比时，用 failed_precondition 归因补全每周耗尽窗口', async () => {
@@ -421,10 +414,7 @@ describe('AccountUsageCell Devin 订阅式用量展示', () => {
     expect(bar(wrapper, weeklyLabel).attributes('data-exhausted')).toBe('true')
     expect(bar(wrapper, weeklyLabel).attributes('data-reset')).toBe('2026-11-29T16:00:00+08:00')
 
-    const banner = wrapper.get('[data-test="devin-quota-exhausted"]').text()
-    expect(banner).toContain(weeklyLabel)
-    expect(banner).not.toContain(dailyLabel)
-    // 上游错误原文不再单独展示；额度耗尽状态与耗尽窗口已由横幅与进度条表达。
+    expect(wrapper.find('[data-test="devin-quota-exhausted"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="devin-quota-exhausted-detail"]').exists()).toBe(false)
   })
 
@@ -462,7 +452,7 @@ describe('AccountUsageCell Devin 订阅式用量展示', () => {
     await flushPromises()
 
     expect(bar(wrapper, weeklyLabel).attributes('data-exhausted')).toBe('true')
-    expect(wrapper.get('[data-test="devin-quota-exhausted"]').text()).toContain(weeklyLabel)
+    expect(wrapper.find('[data-test="devin-quota-exhausted"]').exists()).toBe(false)
   })
 
   it('手动刷新令牌变化时重新请求批量用量', async () => {

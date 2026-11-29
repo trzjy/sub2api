@@ -518,20 +518,6 @@
             <span class="text-[10px] text-gray-500 dark:text-gray-400">{{ devinBalance }}</span>
           </div>
 
-          <!-- 耗尽窗口由可信快照或上游 failed_precondition 归因决定 -->
-          <div
-            v-if="devinQuotaExhausted"
-            data-test="devin-quota-exhausted"
-            class="inline-flex flex-wrap items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300"
-            :title="t('admin.accounts.usageWindow.upstreamQuotaExhaustedHint')"
-          >
-            <span class="inline-block h-1.5 w-1.5 rounded-full bg-red-500" />
-            {{ t('admin.accounts.usageWindow.upstreamQuotaExhausted') }}
-            <span v-if="devinExhaustedWindows.length">
-              · {{ t('admin.accounts.usageWindow.exhaustedWindows', { windows: devinExhaustedWindows.join('、') }) }}
-            </span>
-            <span v-else>· {{ t('admin.accounts.usageWindow.windowDataUnavailable') }}</span>
-          </div>
           <UsageProgressBar
             v-if="devinDailyBar"
             :label="t('admin.accounts.usageWindow.windows.daily')"
@@ -1658,8 +1644,6 @@ const devinWeeklyBar = computed(() => {
     ? devinMarkerBar(devinUsage.value?.weekly_reset_at)
     : null
 })
-const devinHasWindowSnapshot = computed(() => Boolean(devinDailyBar.value || devinWeeklyBar.value))
-
 // 查询失败与「确实耗尽」分开：错误单独一行展示，窗口条置灰。
 // 本站费用折算失败（local_cost）只影响费用行，不否定已成功获取的额度快照。
 const devinQueryError = computed(() => {
@@ -1716,21 +1700,6 @@ const devinWeeklyExhausted = computed(
     (devinWeeklyBar.value?.exhausted ?? false) &&
     (devinWeeklyBar.value?.fromMarker === true || devinSnapshotTrustworthy.value)
 )
-
-// 耗尽窗口名来自快照或上游窗口归因，不再猜「窗口未知」。
-const devinExhaustedWindows = computed(() => {
-  const windows: string[] = []
-  if (devinDailyExhausted.value) windows.push(t('admin.accounts.usageWindow.windows.daily'))
-  if (devinWeeklyExhausted.value) windows.push(t('admin.accounts.usageWindow.windows.weekly'))
-  return windows
-})
-// 有可信快照时快照说了算；没有快照时 marker 是唯一证据。
-// 过期/查询失败时否决快照推导的耗尽，但保留 marker 归因的窗口耗尽。
-const devinQuotaExhausted = computed(() => {
-  if (devinExhaustedWindows.value.length > 0) return true
-  if (!devinSnapshotTrustworthy.value || devinHasWindowSnapshot.value) return false
-  return devinQuotaMarker.value
-})
 
 // 本站折算费用：官方单价 × 本网关记录 token（后端 devin_usage.local_cost 透传）。
 // 仅当 usd 为有限数时渲染；unpriced_models 非空时追加名单并在 title 说明未定价模型不计入。

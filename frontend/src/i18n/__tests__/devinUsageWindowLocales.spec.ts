@@ -8,9 +8,6 @@ const en = (enAccounts as any).accounts.usageWindow
 const genericKeys = [
   'remaining',
   'exhausted',
-  'upstreamQuotaExhausted',
-  'upstreamQuotaExhaustedHint',
-  'exhaustedWindows',
   'windowDataUnavailable',
   'queryFailed',
   'fetchedAt',
@@ -41,14 +38,13 @@ describe('Devin 用量窗口中文映射（复用通用订阅文案）', () => {
       expect(placeholders(zh[key]), key).toEqual(placeholders(en[key]))
     }
     expect(placeholders(zh.remaining)).toEqual(['percent'])
-    expect(placeholders(zh.exhaustedWindows)).toEqual(['windows'])
     expect(placeholders(zh.queryFailed)).toEqual(['reason'])
     expect(placeholders(zh.fetchedAt)).toEqual(['time'])
   })
 
-  it('已耗尽与查询失败语义明确', () => {
-    expect(zh.upstreamQuotaExhausted).toContain('额度耗尽')
-    expect(en.upstreamQuotaExhausted).toMatch(/quota exhausted/i)
+  it('窗口耗尽与查询失败文案语义明确', () => {
+    expect(zh.exhausted).toContain('耗尽')
+    expect(en.exhausted).toMatch(/exhausted/i)
     expect(zh.queryFailed).toContain('查询失败')
     expect(en.queryFailed).toMatch(/Query failed/i)
     expect(zh.stale).toContain('过期')
