@@ -40,6 +40,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -50,6 +51,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -541,14 +543,6 @@ func (s *CursorExecutionService) Execute(
 		cursorPhaseLog(ctx, zapcore.WarnLevel, "request_conversion_failed", upstreamModel, fields...)
 		return nil, err
 	}
-	// §3.2 出站边界①：builder 成功后立刻记录不可逆 wire 元数据（此时尚无 session）。
-	// 只读 wire 结构，不读 prompt / 工具名 / 参数 / schema / 凭据；解析失败仅落 false 枚举。
-	agentRunFields := []zap.Field{
-		zap.Int64("account_id", account.ID),
-		zap.String("upstream_model", upstreamModel),
-	}
-	agentRunFields = append(agentRunFields, cursorAgentRunWireEvidenceFields(payload)...)
-	cursorPhaseLog(ctx, zapcore.InfoLevel, "agent_run_wire_evidence", upstreamModel, agentRunFields...)
 	if _, err := authProvider.CursorUpstreamAuth(ctx); err != nil {
 		return nil, err
 	}
@@ -561,7 +555,6 @@ func (s *CursorExecutionService) Execute(
 	cursorPhaseLog(ctx, zapcore.DebugLevel, "auth_done", upstreamModel,
 		zap.Int64("account_id", account.ID))
 	cursorPhaseLog(ctx, zapcore.DebugLevel, "convert_done", upstreamModel)
-	cursorPhaseLog(ctx, zapcore.InfoLevel, "agent_run_begin", upstreamModel)
 
 	// 会话登记：状态所有者、统一索引、批次判定与 §25.4/§25.5 生命周期都在本服务内。
 	session := s.sessions.start(cursorSessionSpec{
@@ -581,6 +574,17 @@ func (s *CursorExecutionService) Execute(
 	if session == nil {
 		return nil, fmt.Errorf("%w: cursor execution service is stopped", ErrCursorExecutionUnavailable)
 	}
+	agentRunFields := []zap.Field{
+		zap.String("session_id", session.id),
+		zap.Int64("account_id", account.ID),
+		zap.Int64("quota_key_id", session.spec.quotaKeyID),
+		zap.String("inbound_protocol", cursorProtocolIndexName(req.Protocol)),
+		zap.String("upstream_model", upstreamModel),
+	}
+	agentRunFields = append(agentRunFields, cursorAgentRunWireEvidenceFields(payload)...)
+	cursorPhaseLog(ctx, zapcore.InfoLevel, "agent_run_wire_evidence", upstreamModel, agentRunFields...)
+	cursorPhaseLog(ctx, zapcore.InfoLevel, "agent_run_begin", upstreamModel,
+		zap.String("session_id", session.id))
 	// 重建落点（2026-11-04 收口 M5）：只记 ID 与原因枚举，不记正文/凭据。
 	// 排查"死号 → 新号"时必须能在日志里连起来，不能只看到重建开始看不到落到哪。
 	if rebuildRequested {
@@ -1813,7 +1817,9 @@ func (s *CursorExecutionService) runCursorAgentRunPump(
 			parseDoneFields := []zap.Field{
 				zap.String("outcome", termOutcome),
 				zap.Bool("stream", opts.stream),
+				zap.String("session_id", session.id),
 			}
+			parseDoneFields = append(parseDoneFields, cursorAgentRunResponseEvidenceFields(resp)...)
 			if sealReason != nil {
 				parseDoneFields = append(parseDoneFields, zap.String("seal_blocked_reason", sealReason.Error()))
 			}
@@ -10290,6 +10296,7 @@ func cursorAgentRunWireEvidenceFields(payload []byte) []zap.Field {
 	fields = append(fields, zap.String("action", cursorAgentRunWireAction(runFields)))
 
 	if state, ok := cursorFindField(runFields, cursorFldRunConversationState); ok && state.Wire == cursorWireBytes {
+		fields = append(fields, zap.Int("state_bytes", len(state.Bytes)), zap.String("state_sha256", cursorEvidenceSHA256(state.Bytes)))
 		stateFields, err := cursorDecodeProtobuf(state.Bytes)
 		if err != nil {
 			fields = append(fields, zap.Bool("state_parse_ok", false))
@@ -10313,12 +10320,30 @@ func cursorAgentRunWireEvidenceFields(payload []byte) []zap.Field {
 	} else {
 		fields = append(fields, zap.Bool("state_parse_ok", false))
 	}
+	if action, ok := cursorFindField(runFields, cursorFldRunAction); ok && action.Wire == cursorWireBytes {
+		fields = append(fields, zap.Int("action_bytes", len(action.Bytes)), zap.String("action_sha256", cursorEvidenceSHA256(action.Bytes)))
+	}
 
 	if requested, ok := cursorFindField(runFields, cursorFldRunRequestedModel); ok && requested.Wire == cursorWireBytes {
+		fields = append(fields, zap.String("requested_model_sha256", cursorEvidenceSHA256(requested.Bytes)))
 		requestedFields, err := cursorDecodeProtobuf(requested.Bytes)
 		if err != nil {
 			fields = append(fields, zap.Bool("model_id_parse_ok", false))
 		} else {
+			maxMode := "absent"
+			for _, field := range requestedFields {
+				if field.Number != cursorFldRequestedModelMaxMode {
+					continue
+				}
+				if maxMode != "absent" || field.Wire != cursorWireVarint || field.Varint > 1 {
+					maxMode = "invalid"
+				} else if field.Varint == 1 {
+					maxMode = "true"
+				} else {
+					maxMode = "false"
+				}
+			}
+			fields = append(fields, zap.String("requested_model_max_mode", maxMode))
 			id, idOK := cursorFindField(requestedFields, cursorFldRequestedModelID)
 			if !idOK || id.Wire != cursorWireBytes {
 				fields = append(fields, zap.Bool("model_id_parse_ok", false))
@@ -10388,6 +10413,17 @@ func cursorAgentRunWireEvidenceFields(payload []byte) []zap.Field {
 		}
 	}
 	fields = append(fields, zap.Int("prefetched_blob_count", blobs))
+	return fields
+}
+
+func cursorAgentRunResponseEvidenceFields(resp *CursorUpstreamResponse) []zap.Field {
+	fields := []zap.Field{zap.Int("agent_run_http_status", resp.StatusCode)}
+	if target, err := url.Parse(resp.TargetURL); err == nil && target.Host != "" {
+		fields = append(fields, zap.String("agent_run_target_host", target.Host))
+	}
+	if id := strings.TrimSpace(resp.Header.Get("x-request-id")); len(id) == 36 && uuid.Validate(id) == nil {
+		fields = append(fields, zap.String("agent_run_response_request_id", id))
+	}
 	return fields
 }
 

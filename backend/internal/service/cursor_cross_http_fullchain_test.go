@@ -1565,5 +1565,11 @@ func TestCursorNativeRebuildContinuesNewToolAndNoticeEvidence(t *testing.T) {
 	require.Equal(t, "req-rebuilt-tool-result", frameEvidencePhaseField(currentLogs, "upstream_parameter_notice", "request_id"))
 	require.Equal(t, 1, phaseCount(currentLogs, "upstream_parameter_notice"))
 	require.Equal(t, "parameter_unsupported", frameEvidencePhaseField(currentLogs, "response_parse_done", "outcome"))
+	sessionID := frameEvidencePhaseField(logs, "agent_run_wire_evidence", "session_id")
+	require.NotEmpty(t, sessionID)
+	require.Equal(t, sessionID, frameEvidencePhaseField(currentLogs, "upstream_parameter_notice", "session_id"))
+	require.Equal(t, sessionID, frameEvidencePhaseField(currentLogs, "response_parse_done", "session_id"))
+	require.Equal(t, "200", frameEvidencePhaseField(currentLogs, "response_parse_done", "agent_run_http_status"))
+	require.NotEmpty(t, frameEvidencePhaseField(currentLogs, "response_parse_done", "agent_run_target_host"))
 	require.Eventually(t, func() bool { n, complete := settlement.snapshot(); return n == 1 && complete == 0 }, time.Second, time.Millisecond)
 }

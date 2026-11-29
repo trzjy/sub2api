@@ -13,7 +13,9 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -84,6 +86,19 @@ func TestCursorAgentRunWireEvidenceRealOutboundFieldsAndHash(t *testing.T) {
 	mcp, ok := cursorFindField(runFields, cursorFldRunMcpTools)
 	require.True(t, ok, "tools must be declared in AgentRun.f4")
 	mcpSum := sha256.Sum256(mcp.Bytes)
+	for _, segment := range []struct {
+		field  int
+		prefix string
+	}{
+		{cursorFldRunConversationState, "state"},
+		{cursorFldRunAction, "action"},
+		{cursorFldRunRequestedModel, "requested_model"},
+	} {
+		wire, found := cursorFindField(runFields, segment.field)
+		require.True(t, found)
+		digest := sha256.Sum256(wire.Bytes)
+		require.Equal(t, hex.EncodeToString(digest[:]), frameEvidencePhaseField(logs, "agent_run_wire_evidence", segment.prefix+"_sha256"))
+	}
 
 	require.Equal(t, 1, phaseCount(logs, "agent_run_wire_evidence"))
 	require.Equal(t, fmt.Sprint(expectedTop), frameEvidencePhaseField(logs, "agent_run_wire_evidence", "wire_fields"))
@@ -96,7 +111,10 @@ func TestCursorAgentRunWireEvidenceRealOutboundFieldsAndHash(t *testing.T) {
 	require.Equal(t, fmt.Sprint(len(mcp.Bytes)), frameEvidencePhaseField(logs, "agent_run_wire_evidence", "mcp_def_bytes"))
 	require.Equal(t, hex.EncodeToString(mcpSum[:]), frameEvidencePhaseField(logs, "agent_run_wire_evidence", "mcp_def_sha256"))
 	require.Equal(t, "upstream-sonnet", frameEvidencePhaseField(logs, "agent_run_wire_evidence", "model_id"))
+	require.Equal(t, "true", frameEvidencePhaseField(logs, "agent_run_wire_evidence", "requested_model_max_mode"))
 	require.Equal(t, "1", frameEvidencePhaseField(logs, "agent_run_wire_evidence", "account_id"))
+	require.Equal(t, "11", frameEvidencePhaseField(logs, "agent_run_wire_evidence", "quota_key_id"))
+	require.Equal(t, "chat", frameEvidencePhaseField(logs, "agent_run_wire_evidence", "inbound_protocol"))
 	require.Equal(t, "upstream-sonnet", frameEvidencePhaseField(logs, "agent_run_wire_evidence", "upstream_model"))
 	require.Equal(t, "req-wire-evidence", frameEvidencePhaseField(logs, "agent_run_wire_evidence", "request_id"))
 
@@ -105,6 +123,39 @@ func TestCursorAgentRunWireEvidenceRealOutboundFieldsAndHash(t *testing.T) {
 		"BEARER-ACCOUNT-A", "ACTIVATION-CODE-ELEVEN"} {
 		require.False(t, observedContainsText(phaseLogs, private), private)
 	}
+}
+
+func TestCursorAgentRunWireEvidenceMaxMode(t *testing.T) {
+	for name, encoded := range map[string][]byte{
+		"absent":  nil,
+		"false":   cursorAppendVarintField(nil, cursorFldRequestedModelMaxMode, 0),
+		"true":    cursorAppendVarintField(nil, cursorFldRequestedModelMaxMode, 1),
+		"invalid": cursorAppendStringField(nil, cursorFldRequestedModelMaxMode, "PRIVATE-MODE-VALUE"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			requested := append(cursorAppendStringField(nil, cursorFldRequestedModelID, "gemini-3.8-flash"), encoded...)
+			run := cursorAppendBytesField(nil, cursorFldRunRequestedModel, requested)
+			payload := cursorEncodeEnvelope(cursorAppendBytesField(nil, cursorFldAgentRunRequest, run))
+			ctx, logs := cursorPhaseObserverCtx(t, "req-max-mode")
+			cursorPhaseLog(ctx, zap.InfoLevel, "test_wire", "gemini-3.8-flash", cursorAgentRunWireEvidenceFields(payload)...)
+			require.Equal(t, name, frameEvidencePhaseField(logs, "test_wire", "requested_model_max_mode"))
+			require.Equal(t, "0", frameEvidencePhaseField(logs, "test_wire", "requested_model_parameter_count"))
+			require.False(t, observedContainsText(logs, "PRIVATE-MODE-VALUE"))
+		})
+	}
+}
+
+func TestCursorAgentRunResponseEvidenceOmitsPrivateURLAndHeaderData(t *testing.T) {
+	ctx, logs := cursorPhaseObserverCtx(t, "req-privacy")
+	response := &CursorUpstreamResponse{
+		TargetURL:  "https://private-user:private-password@shareai.example:443/private-path?query=private-value",
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"X-Request-Id": {"private-header-value"}},
+	}
+	cursorPhaseLog(ctx, zap.InfoLevel, "test_response", "gemini-3.8-flash", cursorAgentRunResponseEvidenceFields(response)...)
+	require.Equal(t, "shareai.example:443", frameEvidencePhaseField(logs, "test_response", "agent_run_target_host"))
+	require.Empty(t, frameEvidencePhaseField(logs, "test_response", "agent_run_response_request_id"))
+	require.False(t, observedContainsText(logs, "private-"))
 }
 
 // ---------------------------------------------------------------------------
@@ -180,7 +231,12 @@ func TestCursorParameterNoticeStreamAndNonStreamFailClosed(t *testing.T) {
 			ctx = WithCursorSessionHandover(ctx, &cursorTestHandover{settlement: settlement.hook})
 			up := &cursorOutboundUpstream{body: cursorNoticeBody(t, cursorNoticeWithEvent)}
 			repo := newCursorOutboundRepo(map[int64]*ent.QuotaKey{11: {ID: 11, CodeEncrypted: "ACTIVATION-CODE-ELEVEN"}})
-			svc, _ := newCursorOutboundTestService(t, up.handler(), repo, cursorTestDeviceIDs(repo))
+			const upstreamID = "3891cb99-5c28-458b-923d-a374af2825e9"
+			handler := up.handler()
+			svc, _ := newCursorOutboundTestService(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("x-request-id", upstreamID)
+				handler.ServeHTTP(w, r)
+			}), repo, cursorTestDeviceIDs(repo))
 
 			w := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(w)
@@ -200,6 +256,13 @@ func TestCursorParameterNoticeStreamAndNonStreamFailClosed(t *testing.T) {
 			require.Equal(t, "1", frameEvidencePhaseField(logs, "upstream_parameter_notice", "account_id"))
 			require.Equal(t, "req-notice-evidence", frameEvidencePhaseField(logs, "upstream_parameter_notice", "request_id"))
 			require.NotEmpty(t, frameEvidencePhaseField(logs, "upstream_parameter_notice", "session_id"))
+			sessionID := frameEvidencePhaseField(logs, "upstream_parameter_notice", "session_id")
+			require.Equal(t, sessionID, frameEvidencePhaseField(logs, "agent_run_wire_evidence", "session_id"))
+			require.Equal(t, sessionID, frameEvidencePhaseField(logs, "agent_run_begin", "session_id"))
+			require.Equal(t, sessionID, frameEvidencePhaseField(logs, "response_parse_done", "session_id"))
+			require.Equal(t, "200", frameEvidencePhaseField(logs, "response_parse_done", "agent_run_http_status"))
+			require.Equal(t, upstreamID, frameEvidencePhaseField(logs, "response_parse_done", "agent_run_response_request_id"))
+			require.Equal(t, strings.TrimPrefix(svc.cursorExecution.forwarder.HTTP2BaseURL(ctx), "https://"), frameEvidencePhaseField(logs, "response_parse_done", "agent_run_target_host"))
 			require.Equal(t, "upstream-sonnet", frameEvidencePhaseField(logs, "upstream_parameter_notice", "upstream_model"))
 			require.Equal(t, 1, phaseCount(logs, "response_parse_done"))
 			require.Equal(t, "parameter_unsupported", frameEvidencePhaseField(logs, "response_parse_done", "outcome"))
