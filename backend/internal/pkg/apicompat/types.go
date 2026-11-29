@@ -6,7 +6,10 @@ package apicompat
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
+	"strings"
 )
 
 // ---------------------------------------------------------------------------
@@ -82,6 +85,17 @@ type AnthropicContentBlock struct {
 	IsError   bool            `json:"is_error,omitempty"`
 }
 
+// placeholderThinkingSignature derives a deterministic, opaque signature for
+// thinking blocks whose upstream sent none (e.g. DeepSeek). Claude Code and
+// CodeBuddy treat an empty signature as a malformed block and print the whole
+// JSON object to the terminal instead of rendering grey thinking text.
+// sha256 keeps the value opaque and stable for identical content; the first
+// 16 bytes are plenty to avoid collisions while staying short on the wire.
+func placeholderThinkingSignature(thinking string) string {
+	sum := sha256.Sum256([]byte(thinking))
+	return base64.RawURLEncoding.EncodeToString(sum[:16])
+}
+
 func (b AnthropicContentBlock) MarshalJSON() ([]byte, error) {
 	type anthropicContentBlock AnthropicContentBlock
 	base := struct {
@@ -96,15 +110,19 @@ func (b AnthropicContentBlock) MarshalJSON() ([]byte, error) {
 		}{Text: b.Text, anthropicContentBlock: anthropicContentBlock(b)})
 	case "thinking":
 		// 恒输出 signature 键：DeepSeek/Gemini 等严格上游、以及 Grok Build 等
-		// 严格客户端均要求 thinking 块携带 signature 字段（即便为空字符串），
-		// 否则会被丢弃/降级为 redacted，或报 "missing field `signature`"。
-		// 对齐已接受先例 412718edf5。**不伪造**非空签名（DeepSeek 无密文签名），
-		// 无值时发空串占位。嵌入的 anthropicContentBlock 仍提供 type/cache_control 等字段。
+		// 严格客户端均要求 thinking 块携带 signature 字段，否则会被丢弃/降级为
+		// redacted，或报 "missing field `signature`"。上游无密文签名时填入基于
+		// 正文的确定性占位签名，避免编码 Agent 把整块 JSON 原样打印到终端。
+		// 已有非空签名原样保留。嵌入的 anthropicContentBlock 仍提供 type/cache_control 等字段。
+		sig := b.Signature
+		if strings.TrimSpace(sig) == "" {
+			sig = placeholderThinkingSignature(b.Thinking)
+		}
 		return json.Marshal(struct {
 			Thinking  string `json:"thinking"`
 			Signature string `json:"signature"`
 			anthropicContentBlock
-		}{Thinking: b.Thinking, Signature: b.Signature, anthropicContentBlock: anthropicContentBlock(b)})
+		}{Thinking: b.Thinking, Signature: sig, anthropicContentBlock: anthropicContentBlock(b)})
 	default:
 		return json.Marshal(base)
 	}

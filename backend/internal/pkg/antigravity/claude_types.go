@@ -1,6 +1,8 @@
 package antigravity
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"strings"
 )
@@ -123,18 +125,32 @@ type ClaudeContentItem struct {
 	Input any    `json:"input,omitempty"`
 }
 
-// MarshalJSON 保证 thinking 块始终带 thinking/signature 字段（即使为空），
-// 与 Anthropic 官方一致；Grok Build 等严格客户端缺少 signature 会解析失败。
+// placeholderThinkingSignature derives a deterministic, opaque signature for
+// thinking blocks whose upstream sent none (e.g. DeepSeek). Kept local to this
+// package on purpose: apicompat and antigravity have no dependency on each
+// other and this helper must not introduce one.
+func placeholderThinkingSignature(thinking string) string {
+	sum := sha256.Sum256([]byte(thinking))
+	return base64.RawURLEncoding.EncodeToString(sum[:16])
+}
+
+// MarshalJSON 保证 thinking 块始终带 thinking/signature 字段，且与 Anthropic
+// 官方一致：上游无密文签名时填入基于正文的确定性占位签名，避免编码 Agent
+// 把整块 JSON 原样打印到终端；Grok Build 等严格客户端缺少 signature 会解析失败。
 func (c ClaudeContentItem) MarshalJSON() ([]byte, error) {
 	type claudeContentItem ClaudeContentItem
 	if c.Type != "thinking" {
 		return json.Marshal(claudeContentItem(c))
 	}
+	sig := c.Signature
+	if strings.TrimSpace(sig) == "" {
+		sig = placeholderThinkingSignature(c.Thinking)
+	}
 	return json.Marshal(struct {
 		Thinking  string `json:"thinking"`
 		Signature string `json:"signature"`
 		claudeContentItem
-	}{Thinking: c.Thinking, Signature: c.Signature, claudeContentItem: claudeContentItem(c)})
+	}{Thinking: c.Thinking, Signature: sig, claudeContentItem: claudeContentItem(c)})
 }
 
 // ClaudeUsage Claude 用量统计

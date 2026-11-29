@@ -18,11 +18,15 @@ func TestAnthropicContentBlock_ThinkingAlwaysEmitsSignature(t *testing.T) {
 	require.Contains(t, string(b), `"signature"`, "thinking 块必须含 signature 键")
 	require.Contains(t, string(b), `"thinking":"let me think"`)
 
-	// 无 signature 字段的 thinking 块：仍必须输出 signature 键（空串占位，不伪造非空）。
+	// 无 signature 字段的 thinking 块：必须输出非空签名（基于正文的确定性占位值）。
 	noSig := AnthropicContentBlock{Type: "thinking", Thinking: "x"}
 	b2, err := json.Marshal(noSig)
 	require.NoError(t, err)
-	require.Contains(t, string(b2), `"signature":""`, "缺 signature 时必须补空串占位，不得伪造")
+	var wire struct {
+		Signature string `json:"signature"`
+	}
+	require.NoError(t, json.Unmarshal(b2, &wire))
+	require.Equal(t, placeholderThinkingSignature("x"), wire.Signature, "缺 signature 时必须补确定性占位签名，不得留空")
 
 	// 非 thinking 块不应受影响（回归：text 块字节不变）。
 	textBlock := AnthropicContentBlock{Type: "text", Text: "hello"}

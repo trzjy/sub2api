@@ -191,7 +191,12 @@ type ResponsesEventToAnthropicState struct {
 	// PendingThinkingSignature is filled from reasoning.encrypted_content and
 	// emitted as signature_delta before the thinking block is closed.
 	PendingThinkingSignature string
-	HasToolCall              bool
+	// pendingThinkingText collects reasoning_delta fragments of the currently
+	// open thinking block. When the upstream supplies no signature, closeCurrentBlock
+	// derives a deterministic placeholder from this text so a signature_delta is
+	// still emitted before the block stop.
+	pendingThinkingText []string
+	HasToolCall         bool
 
 	// OutputIndexToBlockIdx maps Responses output_index → Anthropic content block index.
 	OutputIndexToBlockIdx map[int]int
@@ -385,6 +390,7 @@ func resToAnthHandleOutputItemAdded(evt *ResponsesStreamEvent, state *ResponsesE
 		state.ContentBlockOpen = true
 		state.CurrentBlockType = "thinking"
 		state.PendingThinkingSignature = strings.TrimSpace(evt.Item.EncryptedContent)
+		state.pendingThinkingText = nil
 
 		events = append(events, AnthropicStreamEvent{
 			Type:  "content_block_start",
@@ -597,6 +603,7 @@ func resToAnthHandleReasoningDelta(evt *ResponsesStreamEvent, state *ResponsesEv
 		return nil
 	}
 
+	state.pendingThinkingText = append(state.pendingThinkingText, evt.Delta)
 	return []AnthropicStreamEvent{{
 		Type:  "content_block_delta",
 		Index: &blockIdx,
@@ -786,20 +793,25 @@ func closeCurrentBlock(state *ResponsesEventToAnthropicState) []AnthropicStreamE
 	}
 	idx := state.ContentBlockIndex
 	var events []AnthropicStreamEvent
-	// Emit signature_delta before stop so Claude clients retain encrypted
-	// reasoning for the next turn (required for Grok multi-turn cache).
+	// Always emit signature_delta before stop so Claude clients retain reasoning
+	// for the next turn (required for Grok multi-turn cache) and never see an
+	// empty signature. When the upstream supplied no signature, derive a
+	// deterministic placeholder from the thinking text we just streamed.
 	if state.CurrentBlockType == "thinking" {
-		if sig := strings.TrimSpace(state.PendingThinkingSignature); sig != "" {
-			events = append(events, AnthropicStreamEvent{
-				Type:  "content_block_delta",
-				Index: &idx,
-				Delta: &AnthropicDelta{
-					Type:      "signature_delta",
-					Signature: sig,
-				},
-			})
+		sig := strings.TrimSpace(state.PendingThinkingSignature)
+		if sig == "" {
+			sig = placeholderThinkingSignature(strings.Join(state.pendingThinkingText, ""))
 		}
+		events = append(events, AnthropicStreamEvent{
+			Type:  "content_block_delta",
+			Index: &idx,
+			Delta: &AnthropicDelta{
+				Type:      "signature_delta",
+				Signature: sig,
+			},
+		})
 		state.PendingThinkingSignature = ""
+		state.pendingThinkingText = nil
 	}
 	state.ContentBlockOpen = false
 	state.ContentBlockIndex++

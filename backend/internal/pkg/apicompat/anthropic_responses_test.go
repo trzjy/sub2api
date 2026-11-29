@@ -887,11 +887,12 @@ func TestStreamingReasoning(t *testing.T) {
 
 	sse, err := ResponsesAnthropicEventToSSE(events[0])
 	require.NoError(t, err)
-	// A1: thinking 块恒带 signature 键（值空串），对齐先例 412718edf5；
-	// 同时校验精确子结构（v0.2.15 引入的严格断言），两者均验证"恒带 signature"。
-	assert.Contains(t, sse, `"content_block":{"thinking":"","signature":"","type":"thinking"}`)
+	// thinking 块恒带非空 signature：上游无密文签名为空串时，MarshalJSON 用基于正文的
+	// 确定性占位值填充（此处正文尚未流出，故基于空串）；同时校验精确子结构。
+	placeholder := placeholderThinkingSignature("")
+	assert.Contains(t, sse, `"content_block":{"thinking":"","signature":"`+placeholder+`","type":"thinking"}`)
 	assert.Contains(t, sse, `"type":"thinking"`)
-	assert.Contains(t, sse, `"signature":""`)
+	assert.Contains(t, sse, `"signature":"`+placeholder+`"`)
 
 	// reasoning text delta
 	events = ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
@@ -924,6 +925,47 @@ func TestStreamingReasoning(t *testing.T) {
 	assert.Equal(t, "signature_delta", events[0].Delta.Type)
 	assert.Equal(t, "enc-rs-stream", events[0].Delta.Signature)
 	assert.Equal(t, "content_block_stop", events[1].Type)
+}
+
+// When the upstream sends no encrypted_content at all, the thinking block must
+// still get a non-empty signature_delta derived from its own thinking text,
+// emitted immediately before content_block_stop.
+func TestStreamingReasoning_NoUpstreamSignatureStillEmitsPlaceholder(t *testing.T) {
+	state := NewResponsesEventToAnthropicState()
+
+	ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
+		Type:     "response.created",
+		Response: &ResponsesResponse{ID: "resp_nosig", Model: "gpt-5.2"},
+	}, state)
+
+	ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
+		Type:        "response.output_item.added",
+		OutputIndex: 0,
+		Item:        &ResponsesOutput{Type: "reasoning"},
+	}, state)
+
+	for _, delta := range []string{"Let me ", "think."} {
+		evs := ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
+			Type:        "response.reasoning_summary_text.delta",
+			OutputIndex: 0,
+			Delta:       delta,
+		}, state)
+		require.Len(t, evs, 1)
+		require.Equal(t, "thinking_delta", evs[0].Delta.Type)
+	}
+
+	events := ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
+		Type:        "response.output_item.done",
+		OutputIndex: 0,
+		Item:        &ResponsesOutput{Type: "reasoning", Status: "completed"},
+	}, state)
+
+	require.Len(t, events, 2, "expect signature_delta followed by content_block_stop")
+	require.Equal(t, "content_block_delta", events[0].Type)
+	require.Equal(t, "signature_delta", events[0].Delta.Type)
+	require.Equal(t, placeholderThinkingSignature("Let me think."), events[0].Delta.Signature)
+	require.NotEmpty(t, events[0].Delta.Signature, "signature_delta must never be empty")
+	require.Equal(t, "content_block_stop", events[1].Type)
 }
 
 func TestStreamingIncomplete(t *testing.T) {

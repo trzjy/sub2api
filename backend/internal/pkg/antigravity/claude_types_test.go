@@ -64,7 +64,11 @@ func TestClaudeContentItem_ThinkingAlwaysHasSignature(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := string(data), `{"thinking":"plan","signature":"","type":"thinking"}`; got != want {
+	wantSig := placeholderThinkingSignature("plan")
+	if wantSig == "" {
+		t.Fatal("placeholder signature must not be empty")
+	}
+	if got, want := string(data), `{"thinking":"plan","signature":"`+wantSig+`","type":"thinking"}`; got != want {
 		t.Fatalf("thinking block = %s, want %s", got, want)
 	}
 
@@ -74,6 +78,35 @@ func TestClaudeContentItem_ThinkingAlwaysHasSignature(t *testing.T) {
 	}
 	if got, want := string(data), `{"type":"text","text":"hi"}`; got != want {
 		t.Fatalf("text block = %s, want %s", got, want)
+	}
+}
+
+func TestClaudeContentItem_ThinkingPlaceholderSignatureDeterministic(t *testing.T) {
+	t.Parallel()
+
+	sig := placeholderThinkingSignature("reasoning body")
+	if sig == "" {
+		t.Fatal("placeholder signature must not be empty")
+	}
+	if sig != placeholderThinkingSignature("reasoning body") {
+		t.Fatal("identical thinking text must produce identical signatures")
+	}
+	if sig == placeholderThinkingSignature("other body") {
+		t.Fatal("different thinking text must produce different signatures")
+	}
+
+	data, err := json.Marshal(ClaudeContentItem{Type: "thinking", Thinking: "reasoning body"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire struct {
+		Signature string `json:"signature"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if wire.Signature != sig {
+		t.Fatalf("thinking signature = %q, want placeholder %q", wire.Signature, sig)
 	}
 }
 
