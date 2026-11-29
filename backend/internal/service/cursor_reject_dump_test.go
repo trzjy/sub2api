@@ -33,6 +33,17 @@ func overrideRejectDumpDirForTest(t *testing.T, dir string) {
 	t.Cleanup(func() { cursorRejectDumpRootDir = old })
 }
 
+func readSingleRejectDump(t *testing.T, dir string) []byte {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	raw, err := os.ReadFile(filepath.Join(dir, entries[0].Name()))
+	require.NoError(t, err)
+	require.True(t, json.Valid(raw), "落盘内容必须是合法 JSON")
+	return raw
+}
+
 func TestRejectDumpDisabledByDefault(t *testing.T) {
 	dir := t.TempDir()
 	overrideRejectDumpDirForTest(t, dir)
@@ -136,4 +147,105 @@ func TestRejectDumpWriteFailureDoesNotBreakCaller(t *testing.T) {
 			Model: "m",
 		}, 1, "m")
 	})
+}
+
+// ---------------------------------------------------------------------------
+// 2026-11-30 加固新增：证据完整性
+// ---------------------------------------------------------------------------
+
+func TestRejectDumpDefaultDirIsPersistentVolume(t *testing.T) {
+	require.Equal(t, "/app/data/cursor-reject-capture", cursorRejectDumpDefaultDir)
+	require.Equal(t, cursorRejectDumpDefaultDir, cursorRejectDumpRootDir,
+		"默认目录必须落在生产持久化挂载卷；单测 override 会在 Cleanup 还原")
+}
+
+func TestRejectDumpPreservesPlainTextInMessageContent(t *testing.T) {
+	dir := t.TempDir()
+	overrideRejectDumpDirForTest(t, dir)
+	t.Setenv(cursorRejectDumpEnv, "1")
+
+	plain := "我们讨论 token: something 这段普通文字，还有 api_key: 只是配置说明，不要脱敏"
+	ctx := context.WithValue(context.Background(), ctxkey.RequestID, "plain-text-01")
+	maybeDumpCursorRejectedRequest(ctx, &CursorExecutionRequest{
+		Chat:          rejectDumpTestChat(plain),
+		Protocol:      cursorProtocolAnthropic,
+		IndexProtocol: "anthropic",
+	}, 9, "plain-model")
+
+	text := string(readSingleRejectDump(t, dir))
+	require.Contains(t, text, "token: something", "正文里的普通文字不得被误脱敏")
+	require.Contains(t, text, "api_key: 只是配置说明", "正文里的普通文字不得被误脱敏")
+	require.NotContains(t, text, cursorRejectDumpRedacted, "没有真实密钥时不应出现脱敏占位符")
+}
+
+func TestRejectDumpTopLevelMetadata(t *testing.T) {
+	dir := t.TempDir()
+	overrideRejectDumpDirForTest(t, dir)
+	t.Setenv(cursorRejectDumpEnv, "1")
+
+	ctx := context.WithValue(context.Background(), ctxkey.RequestID, "meta-req-1234")
+	maybeDumpCursorRejectedRequest(ctx, &CursorExecutionRequest{
+		Chat:          rejectDumpTestChat("hello"),
+		Protocol:      cursorProtocolResponses,
+		IndexProtocol: "responses-index",
+	}, 77, "meta-model")
+
+	var payload map[string]any
+	require.NoError(t, json.Unmarshal(readSingleRejectDump(t, dir), &payload))
+	require.Equal(t, "responses", payload["inbound_protocol"])
+	require.Equal(t, "responses-index", payload["index_protocol"])
+	require.Equal(t, float64(77), payload["account_id"])
+	require.Equal(t, "meta-model", payload["model"])
+	require.Equal(t, "meta-req-1234", payload["request_id"], "必须保留完整 request_id 以便定位原请求")
+	require.NotEmpty(t, payload["captured_at"])
+}
+
+func TestRejectDumpIncludesRawBody(t *testing.T) {
+	dir := t.TempDir()
+	overrideRejectDumpDirForTest(t, dir)
+	t.Setenv(cursorRejectDumpEnv, "1")
+
+	// 原始 wire 含协议转换会丢的结构：thinking / cache_control / tool_use。
+	rawBody := []byte(`{
+		"model":"wire-model",
+		"thinking":{"type":"enabled","budget_tokens":4096},
+		"messages":[{"role":"user","content":[
+			{"type":"text","text":"当前轮 user_message 正文","cache_control":{"type":"ephemeral"}},
+			{"type":"tool_use","id":"tu_1","name":"Read","input":{}}
+		]}]
+	}`)
+	ctx := context.WithValue(context.Background(), ctxkey.RequestID, "raw-body-01")
+	maybeDumpCursorRejectedRequest(ctx, &CursorExecutionRequest{
+		Chat:          rejectDumpTestChat("当前轮 user_message 正文"),
+		RawBody:       rawBody,
+		Protocol:      cursorProtocolAnthropic,
+		IndexProtocol: "anthropic",
+	}, 5, "wire-model")
+
+	raw := readSingleRejectDump(t, dir)
+	var payload map[string]any
+	require.NoError(t, json.Unmarshal(raw, &payload))
+	rb, ok := payload["raw_body"].(map[string]any)
+	require.True(t, ok, "raw_body 必须是结构化对象，不能只存归一化 Chat")
+	require.Contains(t, rb, "thinking")
+	require.Contains(t, rb, "messages")
+
+	text := string(raw)
+	require.Contains(t, text, "当前轮 user_message 正文", "原始消息正文必须原文落盘")
+	require.Contains(t, text, "cache_control")
+	require.Contains(t, text, "tool_use")
+	require.Contains(t, text, "budget_tokens")
+}
+
+func TestRejectDumpStillRedactsStructuredSecrets(t *testing.T) {
+	in := map[string]any{
+		"api_key": "sk-STRUCT-SECRET",
+		"headers": map[string]any{"Authorization": "Bearer tok-STRUCT-SECRET"},
+	}
+	out, ok := redactCursorRejectDumpValue(in).(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, cursorRejectDumpRedacted, out["api_key"])
+	headers, ok := out["headers"].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, cursorRejectDumpRedacted, headers["Authorization"])
 }

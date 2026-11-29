@@ -161,6 +161,11 @@ var ErrCursorContentWhileWaitingTools = errors.New("cursor: model emitted new co
 type CursorExecutionRequest struct {
 	// Chat 是已归一为 Chat Completions 形状的请求（非 nil）。
 	Chat *apicompat.ChatCompletionsRequest
+	// RawBody 是网关入口收到的原始入站请求体字节（未做协议归一化）。
+	// 参数拒绝诊断钩子必须落盘它而非只用 Chat：转换会丢 thinking/tool_use/
+	// cache_control 的 wire 结构，重放体必须与失败时逐字一致。由四个类型化
+	// 构造入口填写；无原始字节时保持 nil（钩子回退到 Chat 的 JSON 表示）。
+	RawBody []byte
 	// SemanticMessages is the request-scoped canonical semantic sequence decoded once
 	// from the raw source protocol. Plan/analyzer and the AgentRun builder share this
 	// one slice; Chat remains the wire-adapter shape used only by the response bridge
@@ -2016,6 +2021,7 @@ func cursorExecuteChatAs(
 	}
 	return exec.Execute(ctx, c, account, &CursorExecutionRequest{
 		Chat:             &ccReq,
+		RawBody:          body,
 		SemanticMessages: sem,
 		Model:            model,
 		Stream:           ccReq.Stream,
@@ -2078,8 +2084,12 @@ func cursorExecuteResponses(
 	if err != nil {
 		return nil, fmt.Errorf("cursor: convert responses to chat completions: %w", err)
 	}
+	// 诊断钩子取证用：Responses 入口只拿到已解码类型，重新序列化仍保留
+	// input/reasoning/tools 等 RawMessage 字段的 wire 结构。
+	rawBody, _ := json.Marshal(req)
 	result, err := exec.Execute(ctx, c, account, &CursorExecutionRequest{
 		Chat:             ccReq,
+		RawBody:          rawBody,
 		SemanticMessages: sem,
 		Model:            req.Model,
 		Stream:           req.Stream,
@@ -2136,8 +2146,12 @@ func cursorExecuteAnthropic(
 	if err != nil {
 		return nil, fmt.Errorf("cursor: convert anthropic messages request: %w", err)
 	}
+	// 诊断钩子取证用：Anthropic 入口只拿到已解码类型，重新序列化仍保留
+	// system/messages/thinking/cache_control 等 RawMessage 字段的 wire 结构。
+	rawBody, _ := json.Marshal(req)
 	return exec.Execute(ctx, c, account, &CursorExecutionRequest{
 		Chat:             ccReq,
+		RawBody:          rawBody,
 		SemanticMessages: sem,
 		Model:            req.Model,
 		Stream:           req.Stream,
@@ -2199,6 +2213,7 @@ func cursorExecuteGeminiNative(
 	}
 	return exec.Execute(ctx, c, account, &CursorExecutionRequest{
 		Chat:             &chat,
+		RawBody:          body,
 		SemanticMessages: sem,
 		Model:            originalModel,
 		Stream:           stream,
