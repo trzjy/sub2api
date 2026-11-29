@@ -642,6 +642,22 @@ func tempUnschedUntil(acc *Account) time.Time {
 // 中位耗时仅 0.8 分钟，无法区分真恢复与偶然抖动。成功一次即把 ConsecutiveSuccesses 计数回写
 // （账号保持停调），达到 probeRecoverySuccessThreshold 才走条件清除恢复；任一失败/降级把计数
 // 归零。计数落 TempUnschedState.ConsecutiveSuccesses，随停调状态一起在重启后存活。
+// backfillDevinQuotaWindow 为存量 Devin 额度耗尽 marker 补写窗口归因。
+// 旧 marker 无 quota_window、error_message 写死 "daily"，真实上游 trailer 文案
+// （探测错误里携带）是 daily/weekly 的唯一权威来源。只在缺归因时补写，不覆盖新数据。
+func backfillDevinQuotaWindow(state *TempUnschedState, probeErr error) {
+	if state == nil || probeErr == nil || state.MatchedKeyword != devinUpstreamQuotaExhaustedMarker || state.QuotaWindow != "" {
+		return
+	}
+	window := devinQuotaExhaustedWindowFromMessage(probeErr.Error())
+	if window == "" {
+		return
+	}
+	state.QuotaWindow = window
+	state.ErrorMessage = probeErr.Error()
+	state.TriggeredAtUnix = time.Now().Unix()
+}
+
 func (p *AccountHealthRecoveryProbeService) probeAccountWithReason(ctx context.Context, acc *Account, expectedUntil time.Time) (stillParked bool) {
 	state, ok := parseHealthBreakerState(acc.TempUnschedulableReason)
 	if !ok || state == nil {
@@ -649,6 +665,12 @@ func (p *AccountHealthRecoveryProbeService) probeAccountWithReason(ctx context.C
 	}
 
 	ok, err := p.runProbe(ctx, acc)
+	// 存量 Devin 额度耗尽 marker 由旧代码写入：没有 quota_window，error_message 写死
+	// "daily"（实际多为 weekly）。探测结果里带着真实 trailer 文案，统一在此补全归因，
+	// 覆盖 degraded 与 failed 两条失败分支（两条都会回写 state）。
+	if err != nil {
+		backfillDevinQuotaWindow(state, err)
+	}
 	// F：账号级候选观察时间（两维度，同一状态入口）。既有的 ClearTempUnschedulable
 	// 恢复路径保持不变，这里仅追加记录账号级 observed_at / attempted_at。
 	// #2：观测提交失败透传（与 E19 口径一致：提交确认成功才允许清理状态）。
@@ -772,16 +794,6 @@ func (p *AccountHealthRecoveryProbeService) probeAccountWithReason(ctx context.C
 	// 记 Info 并不再补探该账号。
 	state.ProbeAttempts++
 	state.ConsecutiveSuccesses = 0
-	// 存量 Devin 额度耗尽 marker 由旧代码写入：没有 quota_window，error_message
-	// 写死 "daily"（实际是 weekly）。探针已拿到真实 trailer 文案，据此补全归因，
-	// 让管理端能在 GetUserStatus 不返回 weekly 百分比时仍显示正确的耗尽窗口。
-	if state.MatchedKeyword == devinUpstreamQuotaExhaustedMarker && state.QuotaWindow == "" {
-		if window := devinQuotaExhaustedWindowFromMessage(err.Error()); window != "" {
-			state.QuotaWindow = window
-			state.ErrorMessage = err.Error()
-			state.TriggeredAtUnix = time.Now().Unix()
-		}
-	}
 	if !p.persistProbeState(ctx, acc.ID, expectedUntil, state) {
 		logger.L().Info("probe attempt bump skipped: temp-unsched generation taken over",
 			zap.Int64("account_id", acc.ID),

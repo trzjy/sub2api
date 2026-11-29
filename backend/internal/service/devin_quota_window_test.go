@@ -1,6 +1,7 @@
 package service
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -48,6 +49,30 @@ func TestDevinQuotaExhaustedWindowFromMessage(t *testing.T) {
 	require.Equal(t, "daily", devinQuotaExhaustedWindowFromMessage(
 		"devin probe upstream trailer error: failed_precondition: Your daily usage quota has been exhausted."))
 	require.Empty(t, devinQuotaExhaustedWindowFromMessage("devin probe upstream trailer error: weekly maintenance"))
+}
+
+func TestBackfillDevinQuotaWindow(t *testing.T) {
+	trailerErr := fmt.Errorf("devin probe upstream trailer error: failed_precondition: Your weekly usage quota has been exhausted.")
+
+	legacy := &TempUnschedState{
+		MatchedKeyword:  devinUpstreamQuotaExhaustedMarker,
+		ErrorMessage:    "devin upstream daily usage quota exhausted",
+		TriggeredAtUnix: 1,
+	}
+	backfillDevinQuotaWindow(legacy, trailerErr)
+	require.Equal(t, "weekly", legacy.QuotaWindow)
+	require.Contains(t, legacy.ErrorMessage, "weekly usage quota has been exhausted")
+	require.Greater(t, legacy.TriggeredAtUnix, int64(1))
+
+	// 已有归因不被覆盖。
+	existing := &TempUnschedState{MatchedKeyword: devinUpstreamQuotaExhaustedMarker, QuotaWindow: "daily"}
+	backfillDevinQuotaWindow(existing, trailerErr)
+	require.Equal(t, "daily", existing.QuotaWindow)
+
+	// 非 Devin marker 不补写。
+	other := &TempUnschedState{MatchedKeyword: "429", QuotaWindow: ""}
+	backfillDevinQuotaWindow(other, trailerErr)
+	require.Empty(t, other.QuotaWindow)
 }
 
 func TestAccountDevinQuotaExhaustedInfo(t *testing.T) {
