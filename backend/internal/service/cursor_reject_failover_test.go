@@ -1,12 +1,17 @@
 package service
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 )
@@ -41,7 +46,10 @@ func TestCursorRejectFailoverSwitchesAccount(t *testing.T) {
 	// errors.Join 保留原链：不结算 usage / 不当成功回复 / CursorUserFacingError 语义都在。
 	require.ErrorIs(t, err, ErrCursorUpstreamParameterUnsupported)
 
-	// 脱敏诊断日志：只记固定安全字段，不记模板原文与凭据。
+	// 脱敏诊断日志：先记 detected（看到拒绝），再记 failover（确实换号），两条都只含固定安全字段。
+	require.Equal(t, 1, phaseCount(logs, "cursor_unsupported_model_parameters_detected"))
+	require.Equal(t, "1", frameEvidencePhaseField(logs, "cursor_unsupported_model_parameters_detected", "account_id"))
+	require.Equal(t, "false", frameEvidencePhaseField(logs, "cursor_unsupported_model_parameters_detected", "body_published"))
 	require.Equal(t, 1, phaseCount(logs, "cursor_unsupported_model_parameters_failover"))
 	require.Equal(t, "1", frameEvidencePhaseField(logs, "cursor_unsupported_model_parameters_failover", "account_id"))
 	require.Equal(t, "false", frameEvidencePhaseField(logs, "cursor_unsupported_model_parameters_failover", "body_published"))
@@ -76,6 +84,7 @@ func TestCursorRejectFailoverStreamSuppressesBody(t *testing.T) {
 	require.True(t, fe.ShouldRetryNextAccount())
 	require.ErrorIs(t, err, ErrCursorUpstreamParameterUnsupported, "原终态错误链必须保留")
 
+	require.Equal(t, 1, phaseCount(logs, "cursor_unsupported_model_parameters_detected"))
 	require.Equal(t, 1, phaseCount(logs, "cursor_unsupported_model_parameters_failover"))
 	require.Equal(t, "false", frameEvidencePhaseField(logs, "cursor_unsupported_model_parameters_failover", "body_published"))
 	require.Equal(t, 1, phaseCount(logs, "upstream_parameter_notice"), "取证事件不得丢")
@@ -139,11 +148,174 @@ func TestCursorRejectFailoverBlockedAfterBodyOrBatch(t *testing.T) {
 			}
 		})
 	}
-	// 三个分支都留下脱敏诊断日志，但都不含模板原文/事件号/凭据。
-	require.Equal(t, 3, phaseCount(logs, "cursor_unsupported_model_parameters_failover"))
-	phaseLogs := logs.FilterField(zap.String("phase", "cursor_unsupported_model_parameters_failover"))
+	// 三个分支都记 detected（看到拒绝话术）；只有 clean 分支真正叠加换号、记 failover。
+	// 正文已发布 / 工具批已交付时若仍记 failover，会被误读成"已换号"（外审 MEDIUM）。
+	require.Equal(t, 3, phaseCount(logs, "cursor_unsupported_model_parameters_detected"))
+	require.Equal(t, 1, phaseCount(logs, "cursor_unsupported_model_parameters_failover"),
+		"门禁成立分支才允许出现 failover 日志")
+	phaseLogs := logs.FilterField(zap.String("phase", "cursor_unsupported_model_parameters_detected"))
 	require.False(t, observedContainsText(phaseLogs, cursorNoticeWithEvent))
 	require.False(t, observedContainsText(phaseLogs, "BEARER-ACCOUNT-A"))
+	// failover 日志只对应 clean 分支：body_published=false 且 delivered_batches=0。
+	failoverLogs := logs.FilterField(zap.String("phase", "cursor_unsupported_model_parameters_failover"))
+	require.Equal(t, 1, failoverLogs.Len())
+	require.Equal(t, "false", frameEvidencePhaseField(logs, "cursor_unsupported_model_parameters_failover", "body_published"))
+	require.Equal(t, "0", frameEvidencePhaseField(logs, "cursor_unsupported_model_parameters_failover", "delivered_batches"))
+}
+
+// ---------------------------------------------------------------------------
+// 跨帧拒绝：模板被拆成多帧时前缀帧不得泄露，且换号门禁仍成立（外审 HIGH must-fix）
+// ---------------------------------------------------------------------------
+
+// cursorSSEContent 从 SSE 响应体中提取所有 delta.content 并拼接。
+// 流式文本按帧拆成多个 chunk，不能用连续子串断言"完整放行"，须先还原正文。
+func cursorSSEContent(body string) string {
+	var out strings.Builder
+	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "data: {") {
+			continue
+		}
+		var chunk struct {
+			Choices []struct {
+				Delta struct {
+					Content string `json:"content"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &chunk) != nil {
+			continue
+		}
+		for _, ch := range chunk.Choices {
+			out.WriteString(ch.Delta.Content)
+		}
+	}
+	return out.String()
+}
+
+// cursorSplitNoticeFrames 把整条文本按 rune 均分成 n 段，复现"上游跨帧下发模板"。
+func cursorSplitNoticeFrames(text string, n int) []string {
+	runes := []rune(text)
+	if n <= 0 || len(runes) == 0 {
+		return []string{text}
+	}
+	if n > len(runes) {
+		n = len(runes)
+	}
+	size := (len(runes) + n - 1) / n
+	out := make([]string, 0, n)
+	for i := 0; i < len(runes); i += size {
+		end := i + size
+		if end > len(runes) {
+			end = len(runes)
+		}
+		out = append(out, string(runes[i:end]))
+	}
+	return out
+}
+
+// TestCursorRejectFailoverCrossFrameSuppressesEveryFragment 覆盖跨帧拒绝的核心不变量：
+// 上游把拒绝模板拆成 4 帧时，**没有任何一帧**的文案被 emit 给用户（客户端响应体零泄露），
+// bodyPublished 保持 false → 门禁成立 → 能换号；取证事件不丢。
+func TestCursorRejectFailoverCrossFrameSuppressesEveryFragment(t *testing.T) {
+	ctx, logs := cursorPhaseObserverCtx(t, "req-reject-failover-crossframe")
+	parts := cursorSplitNoticeFrames(cursorNoticeWithEvent, 4)
+	require.Len(t, parts, 4, "跨帧测试必须真的拆成 4 帧")
+
+	svc, _ := newCursorRLStopService(t, cursorNoticeBody(t, parts...))
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	acc := cursorOutboundAccount(1, 11, "BEARER-ACCOUNT-A")
+	res, err := executeCursorForTest(t, svc, ctx, c, acc,
+		cursorRLStopRequestBody(true), "cursor-sonnet", true, time.Now())
+	require.Error(t, err)
+	require.Nil(t, res)
+
+	var fe *UpstreamFailoverError
+	require.ErrorAs(t, err, &fe, "跨帧拒绝也必须能换号")
+	require.Equal(t, GatewayFailureScopeAccount, fe.Scope)
+	require.Equal(t, NextAccountRetry, fe.NextAccountAction)
+	require.ErrorIs(t, err, ErrCursorUpstreamParameterUnsupported)
+
+	// 零泄露：客户端拿到的响应体正文为空，且不含任何一帧的拒绝文案片段。
+	body := rec.Body.String()
+	require.Empty(t, cursorSSEContent(body), "拒绝请求不得 emit 任何正文内容")
+	for i, part := range parts {
+		require.NotContains(t, body, part, "第 %d 帧的拒绝文案泄露给用户", i+1)
+	}
+	require.NotContains(t, body, "该模型参数暂不支持", "模板前缀不得泄露")
+	require.NotContains(t, body, "新开对话", "模板尾部不得泄露")
+
+	require.Equal(t, 1, phaseCount(logs, "cursor_unsupported_model_parameters_detected"))
+	require.Equal(t, 1, phaseCount(logs, "cursor_unsupported_model_parameters_failover"))
+	require.Equal(t, "false", frameEvidencePhaseField(logs, "cursor_unsupported_model_parameters_failover", "body_published"))
+	require.Equal(t, 1, phaseCount(logs, "upstream_parameter_notice"), "取证事件不得丢")
+}
+
+// TestCursorRejectFailoverPrefixDivergenceReleasesBufferedText 覆盖反向用例：正常回答
+// 恰好以模板前缀开头然后分叉时，所有被暂存的文本须完整放行（不丢字、不误判拒绝）。
+func TestCursorRejectFailoverPrefixDivergenceReleasesBufferedText(t *testing.T) {
+	ctx, logs := cursorPhaseObserverCtx(t, "req-reject-prefix-divergence")
+	prefix := "该模型参数暂不支持"
+	diverged := "，但这只是正常回答：你好世界"
+	require.True(t, strings.HasPrefix(cursorParameterNoticeTemplate, prefix), "前缀必须是真实模板前缀")
+
+	svc, _ := newCursorRLStopService(t, cursorNoticeBody(t, prefix, diverged))
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	acc := cursorOutboundAccount(1, 11, "BEARER-ACCOUNT-A")
+	res, err := executeCursorForTest(t, svc, ctx, c, acc,
+		cursorRLStopRequestBody(true), "cursor-sonnet", true, time.Now())
+	require.NoError(t, err, "分叉后应作为正常回答成功返回")
+	require.NotNil(t, res)
+
+	body := rec.Body.String()
+	require.Equal(t, prefix+diverged, cursorSSEContent(body), "缓冲文本须完整放行，不丢字不多字")
+	require.Zero(t, phaseCount(logs, "cursor_unsupported_model_parameters_detected"), "不得误判为拒绝")
+	require.Zero(t, phaseCount(logs, "cursor_unsupported_model_parameters_failover"), "不得误判为拒绝而换号")
+}
+
+// TestCursorSSEStreamCrossFrameRejectSuppressesAndDivergenceFlushes 直接驱动 SSE 流，
+// 与端到端用例互补：不看 bodyPublished，而是直接断言 emit 出的 SSE 字节。
+func TestCursorSSEStreamCrossFrameRejectSuppressesAndDivergenceFlushes(t *testing.T) {
+	rejectParts := cursorSplitNoticeFrames(cursorNoticeWithEvent, 5)
+	var rejectBody []byte
+	rejectBody = append(rejectBody, cursorTextDeltaFrame(t, "")...)
+	for _, part := range rejectParts {
+		rejectBody = append(rejectBody, cursorTextDeltaFrame(t, part)...)
+	}
+	rejectBody = append(rejectBody, cursorTurnEndedFrame(t, [2]uint64{1, 11}, [2]uint64{2, 7})...)
+	rejectBody = append(rejectBody, cursorTestEndStream(t, `{}`)...)
+
+	stream := &cursorSSEStream{
+		source: io.NopCloser(bytes.NewReader(rejectBody)),
+		parser: cursorNewStreamParser("cursor-sonnet"),
+	}
+	out, err := io.ReadAll(stream)
+	require.ErrorIs(t, err, ErrCursorUpstreamParameterUnsupported)
+	require.Empty(t, cursorSSEContent(string(out)), "拒绝请求的 SSE 正文必须为空")
+	for _, part := range rejectParts {
+		require.NotContains(t, string(out), part, "拒绝片段不得进入 SSE 输出")
+	}
+	require.NotContains(t, string(out), "该模型参数暂不支持")
+
+	// 分叉：模板前缀帧 + 普通正文帧 → SSE 输出须含完整文本，不丢字节。
+	prefix := "该模型参数暂不支持"
+	diverged := "，正常回答继续"
+	var okBody []byte
+	okBody = append(okBody, cursorTextDeltaFrame(t, "")...)
+	okBody = append(okBody, cursorTextDeltaFrame(t, prefix)...)
+	okBody = append(okBody, cursorTextDeltaFrame(t, diverged)...)
+	okBody = append(okBody, cursorTurnEndedFrame(t, [2]uint64{1, 11}, [2]uint64{2, 7})...)
+	okBody = append(okBody, cursorTestEndStream(t, `{}`)...)
+
+	okStream := &cursorSSEStream{
+		source: io.NopCloser(bytes.NewReader(okBody)),
+		parser: cursorNewStreamParser("cursor-sonnet"),
+	}
+	okOut, err := io.ReadAll(okStream)
+	require.NoError(t, err)
+	require.Equal(t, prefix+diverged, cursorSSEContent(string(okOut)), "分叉缓冲须完整放行，不丢字")
 }
 
 // ---------------------------------------------------------------------------

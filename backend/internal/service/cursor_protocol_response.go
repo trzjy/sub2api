@@ -84,6 +84,18 @@ type cursorSSEStream struct {
 	// 标注"第几帧坏了"。next() 每次进入前把"本次尝试读取的帧序号"写进错误，
 	// 生产日志因此能给出 protocol_frame_index=N（见 cursor_frame_error.go）。
 	frameIndex int
+
+	// ---- 参数拒绝模板的跨帧前缀扣留（防拒绝话术泄露 + 保住换号门禁）----
+	//
+	// 上游可能把拒绝模板拆成多帧下发。原逻辑每帧用"完整模板"匹配，前缀帧未命中
+	// 就当正文 emit，bodyPublished 一旦置位换号门禁即失效，拒绝话术也泄露给用户。
+	// 现在：只要累积文本仍"可能是模板前缀"就暂扣、不 emit；确认分叉再一次性放行
+	// 全部缓冲（不丢字）；完整命中则永久扣留（终态错误由 s.done 兜底返回）。
+	parameterNoticeHold      bool
+	parameterNoticeConfirmed bool
+	// 扣留期间累积的双通道增量（分叉时一次性放行，不重播）。
+	parameterNoticePendingReasoning strings.Builder
+	parameterNoticePendingText      strings.Builder
 }
 
 func (s *cursorSSEStream) Close() error { return s.source.Close() }
@@ -195,15 +207,19 @@ func (s *cursorSSEStream) next() (err error) {
 			// 导致该终态错误直接甩给用户。用 httpRawContent() 按 HTTP 边界判定，不跨续轮
 			// 拼接；命中即扣留本帧正文，但继续读到 usage 帧，让下方 s.done 处的兜底判定
 			// 返回终态错误——既不让错误话术当正文发布，又保留完整 usage 取证。
-			noticeDetected := errors.Is(
-				cursorMatchParameterUnsupported(s.parser.httpRawContent()),
-				ErrCursorUpstreamParameterUnsupported)
-			// 双通道发射：思考走 reasoning_content，正文走 content，二者都即时到达。
-			if ev.Reasoning != "" && !noticeDetected {
-				s.emitStreamReasoning(ev.Reasoning)
-			}
-			if safeText != "" && !noticeDetected {
-				s.emitStreamText(safeText)
+			//
+			// 跨帧加固：上游可能把拒绝模板拆成多帧。只要累积文本"仍可能是模板前缀"
+			// 就暂扣、不 emit 任何字节；与模板分叉则一次性放行全部缓冲（不丢字）；
+			// 完整命中则永久扣留。判定用原始文本（含 <think>），与 matcher 同口径。
+			s.bufferParameterNotice(ev.Reasoning, safeText)
+			if !s.parameterNoticeHold {
+				// 双通道发射：思考走 reasoning_content，正文走 content，二者都即时到达。
+				if ev.Reasoning != "" {
+					s.emitStreamReasoning(ev.Reasoning)
+				}
+				if safeText != "" {
+					s.emitStreamText(safeText)
+				}
 			}
 		}
 		s.done = s.parser.usage.Seen
@@ -211,6 +227,12 @@ func (s *cursorSSEStream) next() (err error) {
 	if s.done {
 		if err := cursorMatchParameterUnsupported(s.parser.httpRawContent()); err != nil {
 			return err
+		}
+		// 收尾仍未确认拒绝（疑似前缀但后缀没凑齐 / 最后一帧才分叉）：
+		// 放行扣留的正文，绝不丢字。完整命中已在上面 return，永久扣留。
+		if s.parameterNoticeHold && !s.parameterNoticeConfirmed {
+			s.parameterNoticeHold = false
+			s.flushParameterNoticePending()
 		}
 	}
 	// 委托检查点（§25.3）：模型在本轮 HTTP 内发出 mcp_args 委托并暂停等待真实结果
@@ -333,6 +355,63 @@ func (s *cursorSSEStream) next() (err error) {
 		s.buffer.WriteString("data: [DONE]\n\n")
 	}
 	return nil
+}
+
+// cursorParameterNoticePrefixPossible 判定 acc 与参数拒绝模板是否仍"互为前缀"：
+// acc 是模板的前缀（模板尚未凑齐），或模板是 acc 的前缀（模板已凑齐、动态后缀待定）。
+// 两者都不成立说明累积文本已与模板分叉，被扣留的缓冲必须放行。
+func cursorParameterNoticePrefixPossible(acc string) bool {
+	if acc == "" {
+		return true
+	}
+	return strings.HasPrefix(cursorParameterNoticeTemplate, acc) ||
+		strings.HasPrefix(acc, cursorParameterNoticeTemplate)
+}
+
+// bufferParameterNotice 在"疑似拒绝前缀"窗口内扣留文本增量：
+//   - 已确认拒绝：永久扣留后续所有文本（含后缀与尾巴），绝不交付用户；
+//   - 完整命中模板：转为已确认，连同此前缓冲的前缀帧一并扣留；
+//   - 仍是模板前缀：继续扣留，等后续帧确认；
+//   - 已分叉：一次性放行全部缓冲，本帧也恢复按正常正文发射。
+//
+// 判定用 httpRawContent()（原始文本、按 HTTP 边界切片），与完整 matcher 同口径。
+func (s *cursorSSEStream) bufferParameterNotice(reasoning, text string) {
+	if s.parameterNoticeConfirmed {
+		s.parameterNoticePendingReasoning.WriteString(reasoning)
+		s.parameterNoticePendingText.WriteString(text)
+		return
+	}
+	raw := strings.TrimSpace(s.parser.httpRawContent())
+	if errors.Is(cursorMatchParameterUnsupported(raw), ErrCursorUpstreamParameterUnsupported) {
+		s.parameterNoticeConfirmed = true
+		s.parameterNoticeHold = true
+		s.parameterNoticePendingReasoning.WriteString(reasoning)
+		s.parameterNoticePendingText.WriteString(text)
+		return
+	}
+	if cursorParameterNoticePrefixPossible(raw) {
+		s.parameterNoticeHold = true
+		s.parameterNoticePendingReasoning.WriteString(reasoning)
+		s.parameterNoticePendingText.WriteString(text)
+		return
+	}
+	if s.parameterNoticeHold {
+		s.parameterNoticeHold = false
+		s.flushParameterNoticePending()
+	}
+}
+
+// flushParameterNoticePending 一次性写出疑似前缀窗口内被扣留的文本（分叉时调用）。
+// 先 reasoning 后 text，与正常双通道发射顺序一致；写完即清空缓冲，不重播。
+func (s *cursorSSEStream) flushParameterNoticePending() {
+	if s.parameterNoticePendingReasoning.Len() > 0 {
+		s.emitStreamReasoning(s.parameterNoticePendingReasoning.String())
+		s.parameterNoticePendingReasoning.Reset()
+	}
+	if s.parameterNoticePendingText.Len() > 0 {
+		s.emitStreamText(s.parameterNoticePendingText.String())
+		s.parameterNoticePendingText.Reset()
+	}
 }
 
 // emitStreamText 写出正文增量：正文就是正文，即时全额写出，不扣留、不改写。

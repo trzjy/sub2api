@@ -431,12 +431,21 @@ func isCursorErrorOpenAICode(code string) bool {
 // 两条链，errors.As(err, &fe) 拿到换号语义，errors.Is(err, ErrCursorUpstreamParameterUnsupported)
 // 仍成立，维持「不结算 usage / 不当成功回复」语义。不调任何停号/冷却回调（拒绝是上游
 // 瞬时状态，不是账号坏了）。日志只记固定安全字段，不落上游原文/模板原文/凭据。
+//
+// 两条日志语义严格区分（外审 must-fix）：
+//   - detected：只要看到拒绝话术就记，含门禁字段，但不代表换号；
+//   - failover：仅在门禁成立、确实 errors.Join 叠加换号错误后才记。
+//
+// 旧实现只有一条 failover 且记在门禁检查之前，正文已发布（不换号）时也会出现，
+// 被误读成"已换号"。
 func cursorParameterUnsupportedFailover(err error, session *cursorSessionRecord, account *Account, ctx context.Context, originalModel string) error {
-	cursorPhaseLog(ctx, zapcore.WarnLevel, "cursor_unsupported_model_parameters_failover", originalModel,
+	fields := []zap.Field{
 		zap.Int64("account_id", account.ID),
 		zap.Bool("body_published", session.bodyPublished),
 		zap.Int("delivered_batches", int(session.deliveredBatchSeq)),
-		zap.String("reason", "upstream_rejected_model_parameters"))
+		zap.String("reason", "upstream_rejected_model_parameters"),
+	}
+	cursorPhaseLog(ctx, zapcore.WarnLevel, "cursor_unsupported_model_parameters_detected", originalModel, fields...)
 	if !session.bodyPublished && session.deliveredBatchSeq == 0 {
 		err = errors.Join(&UpstreamFailoverError{
 			StatusCode:        http.StatusBadGateway,
@@ -447,6 +456,7 @@ func cursorParameterUnsupportedFailover(err error, session *cursorSessionRecord,
 			ClientStatusCode:  http.StatusBadGateway,
 			ClientMessage:     infraerrors.CursorExecModelUnavailable,
 		}, err)
+		cursorPhaseLog(ctx, zapcore.WarnLevel, "cursor_unsupported_model_parameters_failover", originalModel, fields...)
 	}
 	return err
 }
@@ -1209,7 +1219,7 @@ func (s *CursorExecutionService) cursorResumeRebuildError(
 			matched = true
 		}
 	}
-			// ERROR_OPENAI 是本分支的唯一业务码例外（上游自身故障，非请求侧问题）。
+	// ERROR_OPENAI 是本分支的唯一业务码例外（上游自身故障，非请求侧问题）。
 	if !matched {
 		return nil
 	}
