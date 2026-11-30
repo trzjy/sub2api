@@ -190,11 +190,19 @@ func (s *cursorSSEStream) next() (err error) {
 			if err := cursorMatchKeyRejected(s.parser.rawContent); err != nil {
 				return err
 			}
+			// 参数拒绝通知是上游的错误话术，不是模型正文：必须在 emitStreamText 之前判定。
+			// 一旦当正文发布，pump 会立即置 session.bodyPublished=true，把换号门禁卡死，
+			// 导致该终态错误直接甩给用户。用 httpRawContent() 按 HTTP 边界判定，不跨续轮
+			// 拼接；命中即扣留本帧正文，但继续读到 usage 帧，让下方 s.done 处的兜底判定
+			// 返回终态错误——既不让错误话术当正文发布，又保留完整 usage 取证。
+			noticeDetected := errors.Is(
+				cursorMatchParameterUnsupported(s.parser.httpRawContent()),
+				ErrCursorUpstreamParameterUnsupported)
 			// 双通道发射：思考走 reasoning_content，正文走 content，二者都即时到达。
-			if ev.Reasoning != "" {
+			if ev.Reasoning != "" && !noticeDetected {
 				s.emitStreamReasoning(ev.Reasoning)
 			}
-			if safeText != "" {
+			if safeText != "" && !noticeDetected {
 				s.emitStreamText(safeText)
 			}
 		}

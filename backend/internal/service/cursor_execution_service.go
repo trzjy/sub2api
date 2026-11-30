@@ -424,6 +424,33 @@ func isCursorErrorOpenAICode(code string) bool {
 	return strings.EqualFold(strings.TrimSpace(code), "ERROR_OPENAI")
 }
 
+// cursorParameterUnsupportedFailover 把上游参数拒绝终态错误叠加为可换号 failover。
+//
+// 仅在「未发布正文 && 未交付工具批」时叠加；否则原样返回，禁止 mid-stream 换号。
+// 关键契约：不得用 &UpstreamFailoverError{...} 整体替换 err——用 errors.Join 同时保留
+// 两条链，errors.As(err, &fe) 拿到换号语义，errors.Is(err, ErrCursorUpstreamParameterUnsupported)
+// 仍成立，维持「不结算 usage / 不当成功回复」语义。不调任何停号/冷却回调（拒绝是上游
+// 瞬时状态，不是账号坏了）。日志只记固定安全字段，不落上游原文/模板原文/凭据。
+func cursorParameterUnsupportedFailover(err error, session *cursorSessionRecord, account *Account, ctx context.Context, originalModel string) error {
+	cursorPhaseLog(ctx, zapcore.WarnLevel, "cursor_unsupported_model_parameters_failover", originalModel,
+		zap.Int64("account_id", account.ID),
+		zap.Bool("body_published", session.bodyPublished),
+		zap.Int("delivered_batches", int(session.deliveredBatchSeq)),
+		zap.String("reason", "upstream_rejected_model_parameters"))
+	if !session.bodyPublished && session.deliveredBatchSeq == 0 {
+		err = errors.Join(&UpstreamFailoverError{
+			StatusCode:        http.StatusBadGateway,
+			Stage:             GatewayFailureStage("upstream"),
+			Scope:             GatewayFailureScopeAccount,
+			Reason:            GatewayFailureReason("cursor_unsupported_model_parameters"),
+			NextAccountAction: NextAccountRetry,
+			ClientStatusCode:  http.StatusBadGateway,
+			ClientMessage:     infraerrors.CursorExecModelUnavailable,
+		}, err)
+	}
+	return err
+}
+
 // Execute 是 Cursor 出站与响应回写的唯一实现。
 //
 // 五步，任一步失败即失败关闭（绝不降级、绝不换上游、绝不伪造 usage）：
@@ -753,6 +780,24 @@ func (s *CursorExecutionService) Execute(
 					ClientMessage:     infraerrors.CursorExecAccountRejected,
 				}, err)
 			}
+			return
+		}
+		// 参数拒绝（上游完整回吐固定模板「该模型参数暂不支持，请切换其他模型使用；
+		// 若仍提示，则切换模型+新开对话」）：本组硬编码参数本身正确，上游对同一账号/
+		// 同一组参数是概率性拒绝（铁证：session-c7f7ebcc 中同字节请求隔 10 秒一拒一成），
+		// 因此这不是请求侧问题，也不代表账号损坏，不需要停用或冷却。
+		// 与模型不可用同一分类点：换成可换号错误，由既有 failover 循环换到本组下一个
+		// cursor 账号重试；不调任何停号/冷却回调。
+		//
+		// 关键契约：换号构造不得整体替换原始错误——用 errors.Join 同时保留两条链：
+		//   - errors.As(err, &fe) 拿到 *UpstreamFailoverError（换号语义）；
+		//   - errors.Is(err, ErrCursorUpstreamParameterUnsupported) 仍成立，维持
+		//     「不结算 usage / 不当成功回复」与 CursorUserFacingError 既有语义。
+		// 换号判据仍为未发布正文 && 未交付工具批（禁止 mid-stream 换号），不满足时
+		// 原样返回。日志只记固定安全字段，绝不落上游原文/模板原文/凭据。
+		var upe *CursorParameterUnsupportedError
+		if errors.As(err, &upe) {
+			err = cursorParameterUnsupportedFailover(err, session, account, ctx, originalModel)
 			return
 		}
 		// 上游对本账号回吐「非业务码」的终态错误（Connect 传输码：internal / unknown /
@@ -1974,53 +2019,6 @@ func requireCursorExecution(exec *CursorExecutionService) error {
 
 // cursorExecuteChat 把**入站 Chat Completions 请求体解码一次**后交执行部件。
 //
-// cursorUpstreamRejectsHighReasoningEffort 判定上游模型是否已知不接受
-// reasoning.effort=high。目前仅 deepseek-flash 系（如 deepseek-v41-flash-1017）
-// 实测：high 被上游拒绝、"该模型参数暂不支持"；low 可用。其它模型一律 false，
-// 保证零行为变化。判断依据优先用映射后的上游模型名，而非客户端可见模型名。
-func cursorUpstreamRejectsHighReasoningEffort(upstreamModel string) bool {
-	normalized := strings.ToLower(strings.TrimSpace(upstreamModel))
-	if i := strings.LastIndex(normalized, "/"); i >= 0 {
-		normalized = normalized[i+1:]
-	}
-	normalized = strings.ReplaceAll(normalized, "_", "-")
-	return strings.Contains(normalized, "deepseek") && strings.Contains(normalized, "flash")
-}
-
-// cursorEffectiveReasoningEffort 对已知不接受高 effort 的上游模型把 high 降级为 low。
-// 只改明确判定的上游模型 + 明确的 high 值；其它输入原样返回（字节级不变）。
-// 降级留痕只记原 effort / 目标模型 / 降级后值，不记任何正文。
-func cursorEffectiveReasoningEffort(ctx context.Context, upstreamModel, effort string) string {
-	if !strings.EqualFold(strings.TrimSpace(effort), "high") {
-		return effort
-	}
-	if !cursorUpstreamRejectsHighReasoningEffort(upstreamModel) {
-		return effort
-	}
-	cursorPhaseLog(ctx, zapcore.DebugLevel, "reasoning_effort_downgraded", upstreamModel,
-		zap.String("original_effort", effort),
-		zap.String("effective_effort", "low"))
-	return "low"
-}
-
-// cursorResponsesRequestWithEffectiveEffort 按映射后的上游模型返回
-// Reasoning.Effort 已降级的请求副本；无需降级时原样返回入参（零分配、零行为变化）。
-// 原始入站请求绝不原地修改，raw_body 仍保留原始 wire 供拒绝取证重放。
-func cursorResponsesRequestWithEffectiveEffort(ctx context.Context, req *apicompat.ResponsesRequest, upstreamModel string) *apicompat.ResponsesRequest {
-	if req == nil || req.Reasoning == nil {
-		return req
-	}
-	downgraded := cursorEffectiveReasoningEffort(ctx, upstreamModel, req.Reasoning.Effort)
-	if downgraded == req.Reasoning.Effort {
-		return req
-	}
-	cloned := *req
-	reasoning := *req.Reasoning
-	reasoning.Effort = downgraded
-	cloned.Reasoning = &reasoning
-	return &cloned
-}
-
 // Chat 出口不先 Marshal 再 Unmarshal：原始 body 直接解码成类型化请求，工具元数据
 // 随类型自然保留。所有 Chat 出口（OpenAI 两入口、Gateway 的 Chat 出口、Gemini
 // 兼容出口）都调用本函数，保证只有一份解码与分派实现。
@@ -2057,13 +2055,6 @@ func cursorExecuteChatAs(
 	model := strings.TrimSpace(ccReq.Model)
 	if model == "" {
 		return nil, newCursorRequestError(http.StatusBadRequest, infraerrors.CursorReqMissingModel, "chat completions request carries no model")
-	}
-	// deepseek-flash 等上游不接受 reasoning.effort=high：在入站转换处按映射后的
-	// 上游模型降级为 low，避免上游"参数不支持"变成用户可见的 502。
-	if upstreamModel, matched := account.ResolveMappedModel(model); matched {
-		if downgraded := cursorEffectiveReasoningEffort(ctx, upstreamModel, ccReq.ReasoningEffort); downgraded != ccReq.ReasoningEffort {
-			ccReq.ReasoningEffort = downgraded
-		}
 	}
 	sem := cursorDecodeChatSemantic(&ccReq)
 	analysis := cursorAnalyzeSemanticMessages(sem)
@@ -2118,13 +2109,6 @@ func cursorExecuteResponses(
 	if err := cursorValidateResponsesToolChoice(req); err != nil {
 		return nil, err
 	}
-	// deepseek-flash 等上游不接受 reasoning.effort=high：按映射后的上游模型降级。
-	// 复制请求再改 Reasoning，绝不原地改动调用方对象；raw_body 仍保留原始入站
-	// wire，供拒绝取证钩子一字不改重放。
-	effectiveReq := req
-	if upstreamModel, matched := account.ResolveMappedModel(req.Model); matched {
-		effectiveReq = cursorResponsesRequestWithEffectiveEffort(ctx, req, upstreamModel)
-	}
 	tools, err := cursorToolMetaFromResponses(req)
 	if err != nil {
 		return nil, err
@@ -2134,7 +2118,7 @@ func cursorExecuteResponses(
 		return nil, semErr
 	}
 	analysis := cursorAnalyzeSemanticMessages(sem)
-	plan, planErr := cursorPlanFromResponsesCore(sem, analysis, effectiveReq, effectiveReq.Model)
+	plan, planErr := cursorPlanFromResponsesCore(sem, analysis, req, req.Model)
 	if planErr != nil {
 		if errors.Is(planErr, ErrCursorResumeUnsupportedContent) {
 			return nil, newCursorResumeError(http.StatusBadRequest, "unsupported_content", planErr)
@@ -2146,7 +2130,7 @@ func cursorExecuteResponses(
 	if modeErr != nil {
 		return nil, modeErr
 	}
-	ccReq, err := apicompat.ResponsesToChatCompletionsRequestWithOptions(effectiveReq, &apicompat.ResponsesToChatOptions{PreserveInstructions: true})
+	ccReq, err := apicompat.ResponsesToChatCompletionsRequestWithOptions(req, &apicompat.ResponsesToChatOptions{PreserveInstructions: true})
 	if err != nil {
 		return nil, fmt.Errorf("cursor: convert responses to chat completions: %w", err)
 	}
@@ -6869,11 +6853,7 @@ func cursorPlanFromChatCore(sem []cursorSemanticMessage, analysis cursorSemantic
 	if err := builder.intPresence("config.max_completion_tokens", req.MaxCompletionTokens); err != nil {
 		return nil, err
 	}
-	// deepseek-flash 等上游不接受 reasoning.effort=high。入站转换器已先行降级；
-	// 这里按模型能力再守一道（覆盖 resume 等不经过入站转换的重建路径）。
-	// 只改明确判定的模型 + 明确的 high，其它请求写入值不变。
-	effectiveReasoningEffort := cursorEffectiveReasoningEffort(context.Background(), model, req.ReasoningEffort)
-	if err := builder.text("config.reasoning_effort", effectiveReasoningEffort); err != nil {
+	if err := builder.text("config.reasoning_effort", req.ReasoningEffort); err != nil {
 		return nil, err
 	}
 	if err := builder.boolPresence("config.parallel_tool_calls", req.ParallelToolCalls); err != nil {
