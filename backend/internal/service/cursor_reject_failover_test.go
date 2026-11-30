@@ -319,6 +319,156 @@ func TestCursorSSEStreamCrossFrameRejectSuppressesAndDivergenceFlushes(t *testin
 }
 
 // ---------------------------------------------------------------------------
+// SSE 正文丢失回归：完整模板（或模板+合法事件号）命中后再追加正常解释时，
+// 旧实现的 parameterNoticeConfirmed 永久锁死会让缓冲永不释放，成功结束却无正文。
+// ---------------------------------------------------------------------------
+
+// cursorStreamFromFrames 逐帧驱动前的流构造器：source 自带全部帧，可 next() 到任意检查点。
+func cursorStreamFromFrames(t *testing.T, frames ...[]byte) *cursorSSEStream {
+	t.Helper()
+	var body []byte
+	for _, f := range frames {
+		body = append(body, f...)
+	}
+	return &cursorSSEStream{source: io.NopCloser(bytes.NewReader(body)), parser: cursorNewStreamParser("cursor-sonnet")}
+}
+
+// TestCursorRejectFailoverFullTemplateThenNormalTextReleased 覆盖：第一帧恰好是完整模板、
+// 第二帧追加正常解释 → 整条不再严格匹配，须在收到分叉帧后、终态前就放行全部正文。
+func TestCursorRejectFailoverFullTemplateThenNormalTextReleased(t *testing.T) {
+	template := cursorParameterNoticeTemplate
+	extra := "，这是正常回答：你好世界"
+	s := cursorStreamFromFrames(t,
+		cursorTextDeltaFrame(t, ""),
+		cursorTextDeltaFrame(t, template),
+		cursorTextDeltaFrame(t, extra),
+		cursorTurnEndedFrame(t, [2]uint64{1, 11}, [2]uint64{2, 7}),
+		cursorTestEndStream(t, `{}`),
+	)
+
+	require.NoError(t, s.next()) // 空起始帧
+	require.NoError(t, s.next()) // 完整模板帧：暂扣，不发正文
+	require.Empty(t, cursorSSEContent(s.buffer.String()), "完整模板帧应暂扣，不提前泄露")
+	require.NoError(t, s.next()) // 追加正常解释：模板后跟其它内容 → 分叉
+	require.Equal(t, template+extra, cursorSSEContent(s.buffer.String()),
+		"收到分叉帧后、终态前就必须放行完整正文，不能等 s.done")
+
+	require.NoError(t, s.next()) // usage 终态
+	require.NoError(t, s.next()) // EndStream
+	require.Equal(t, template+extra, cursorSSEContent(s.buffer.String()), "终态不得重复或丢失正文")
+}
+
+// TestCursorRejectFailoverTemplateWithEventThenNormalTextReleased 同上，但第一帧是
+// 模板 + 合法事件号（仍严格命中）；追加正常解释后必须立即放行，不被 confirmed 锁死。
+func TestCursorRejectFailoverTemplateWithEventThenNormalTextReleased(t *testing.T) {
+	notice := cursorNoticeWithEvent
+	extra := "，这是正常回答：你好世界"
+	s := cursorStreamFromFrames(t,
+		cursorTextDeltaFrame(t, ""),
+		cursorTextDeltaFrame(t, notice),
+		cursorTextDeltaFrame(t, extra),
+		cursorTurnEndedFrame(t, [2]uint64{1, 11}, [2]uint64{2, 7}),
+		cursorTestEndStream(t, `{}`),
+	)
+
+	require.NoError(t, s.next())
+	require.NoError(t, s.next())
+	require.Empty(t, cursorSSEContent(s.buffer.String()), "模板+合法事件号帧应暂扣")
+	require.NoError(t, s.next())
+	require.Equal(t, notice+extra, cursorSSEContent(s.buffer.String()),
+		"合法事件号后追加正常解释须立即放行完整正文")
+	require.NoError(t, s.next())
+	require.NoError(t, s.next())
+	require.Equal(t, notice+extra, cursorSSEContent(s.buffer.String()))
+}
+
+// TestCursorRejectFailoverEventIDSplitKeepsErrorAndNoSettlement 覆盖：真拒绝的事件号
+// 被拆帧下发（前缀帧停在 13 位数字中间）时，仍不输出任何拒绝片段、保留原错误链、
+// 不结算 usage，且仅按原门禁（未发布正文/未交付批）换号、取证事件不丢。
+func TestCursorRejectFailoverEventIDSplitKeepsErrorAndNoSettlement(t *testing.T) {
+	ctx, logs := cursorPhaseObserverCtx(t, "req-reject-eventid-split")
+	settlement := &cursorFullChainSettlement{}
+	ctx = WithCursorSessionHandover(ctx, &cursorTestHandover{settlement: settlement.hook})
+
+	prefix := cursorParameterNoticeTemplate + " [8] (179566"
+	suffix := "7813078-ac3caa14)"
+	require.Equal(t, cursorNoticeWithEvent, prefix+suffix, "拆帧必须完整还原真拒绝")
+
+	svc, _ := newCursorRLStopService(t, cursorNoticeBody(t, prefix, suffix))
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	acc := cursorOutboundAccount(1, 11, "BEARER-ACCOUNT-A")
+	res, err := executeCursorForTest(t, svc, ctx, c, acc,
+		cursorRLStopRequestBody(true), "cursor-sonnet", true, time.Now())
+
+	require.Error(t, err)
+	require.Nil(t, res)
+	require.ErrorIs(t, err, ErrCursorUpstreamParameterUnsupported, "原拒绝错误链必须保留")
+	var fe *UpstreamFailoverError
+	require.ErrorAs(t, err, &fe, "未发布正文的拒绝仍须按原门禁换号")
+	require.Equal(t, GatewayFailureScopeAccount, fe.Scope)
+	require.Equal(t, NextAccountRetry, fe.NextAccountAction)
+
+	body := rec.Body.String()
+	require.Empty(t, cursorSSEContent(body), "事件号拆帧的拒绝也不得泄露任何正文")
+	require.NotContains(t, body, "该模型参数暂不支持")
+	require.NotContains(t, body, "179566")
+	require.Eventually(t, func() bool {
+		calls, complete := settlement.snapshot()
+		return calls == 1 && complete == 0
+	}, time.Second, time.Millisecond, "拒绝不结算 usage")
+	require.Equal(t, 1, phaseCount(logs, "upstream_parameter_notice"), "取证事件不得丢")
+}
+
+// TestCursorRejectFailoverIncompletePrefixEndDeliversText 覆盖：普通回复以未完成模板
+// 前缀正常结束时，收尾仍须本轮交付全部正文，不丢字、不误判拒绝。
+func TestCursorRejectFailoverIncompletePrefixEndDeliversText(t *testing.T) {
+	prefix := "该模型参数暂不支持，请切换"
+	require.True(t, strings.HasPrefix(cursorParameterNoticeTemplate, prefix), "必须是真模板前缀")
+
+	s := cursorStreamFromFrames(t,
+		cursorTextDeltaFrame(t, ""),
+		cursorTextDeltaFrame(t, prefix),
+		cursorTurnEndedFrame(t, [2]uint64{1, 11}, [2]uint64{2, 7}),
+		cursorTestEndStream(t, `{}`),
+	)
+	out, err := io.ReadAll(s)
+	require.NoError(t, err)
+	require.Equal(t, prefix, cursorSSEContent(string(out)), "未完成模板前缀正常结束时正文须本轮交付")
+}
+
+// TestCursorRejectFailoverToolHandoffFlushesHeldText 覆盖：暂扣正文期间发生工具交接
+// （beginHTTPTurn）时，必须在本轮放行，既不滞留也不重播到续轮。
+func TestCursorRejectFailoverToolHandoffFlushesHeldText(t *testing.T) {
+	held := "该模型参数暂不支持" // 未完成模板前缀，交接前仍被暂扣
+	nextTurn := "续轮正文"
+
+	argsA := cursorSDKTransportBuildMcpArgs("call_a", "get_weather", `{"city":"Beijing"}`)
+	var frames []byte
+	frames = append(frames, cursorTextDeltaFrame(t, held)...)
+	frames = append(frames, cursorSealDiagEnvelope(cursorSealDiagStartedFrame(t, "call_a", "mc1"))...)
+	frames = append(frames, cursorSealDiagEnvelope(cursorSDKTransportExecFrame(argsA))...)
+	frames = append(frames, cursorSealDiagEnvelope(cursorTestToolRequestsListedFrame(t, 1))...)
+	frames = append(frames, cursorTextDeltaFrame(t, nextTurn)...)
+
+	s := cursorSealDiagBuildStream(t, frames)
+	require.NoError(t, s.next()) // 暂扣前缀
+	require.NoError(t, s.next()) // started
+	require.NoError(t, s.next()) // exec(mcp_args) 缺 listed
+	require.NoError(t, s.next()) // listed 补齐 → 交接 + beginHTTPTurn
+
+	require.True(t, s.delegated, "listed 等齐后必须发生交接")
+	require.Equal(t, held, cursorSSEContent(s.buffer.String()),
+		"交接前必须放行本轮暂扣正文，不能滞留到续轮")
+
+	before := s.buffer.Len()
+	require.NoError(t, s.next()) // 续轮正文
+	require.Equal(t, nextTurn, cursorSSEContent(s.buffer.String()[before:]),
+		"续轮只交付本轮正文，暂扣正文不得重播")
+	require.Equal(t, held+nextTurn, cursorSSEContent(s.buffer.String()), "总正文不得丢字或重复")
+}
+
+// ---------------------------------------------------------------------------
 // 任务1撤销确认：reasoning 参数不再被任何路径降级（high 原样透传）
 // ---------------------------------------------------------------------------
 

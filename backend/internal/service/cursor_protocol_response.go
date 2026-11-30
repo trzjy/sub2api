@@ -89,11 +89,14 @@ type cursorSSEStream struct {
 	//
 	// 上游可能把拒绝模板拆成多帧下发。原逻辑每帧用"完整模板"匹配，前缀帧未命中
 	// 就当正文 emit，bodyPublished 一旦置位换号门禁即失效，拒绝话术也泄露给用户。
-	// 现在：只要累积文本仍"可能是模板前缀"就暂扣、不 emit；确认分叉再一次性放行
-	// 全部缓冲（不丢字）；完整命中则永久扣留（终态错误由 s.done 兜底返回）。
-	parameterNoticeHold      bool
-	parameterNoticeConfirmed bool
-	// 扣留期间累积的双通道增量（分叉时一次性放行，不重播）。
+	// 现在：只要累积文本仍"可能补成合法拒绝通知"就暂扣、不 emit；一旦不可能匹配
+	// 就立即一次性放行全部缓冲与本帧（不丢字、不重播）。严格整条匹配只在终态判定：
+	// 命中才丢弃缓冲并返回拒绝错误，否则放行缓冲后正常结束。
+	//
+	// 绝不做"完整命中即永久锁死"：模板后追加正常解释时，整条已不再严格匹配，
+	// 必须按正常正文交付（历史 bug：confirmed 锁死导致成功结束却没有正文）。
+	parameterNoticeHold bool
+	// 扣留期间累积的双通道增量（分叉/收尾/交接时一次性放行，不重播）。
 	parameterNoticePendingReasoning strings.Builder
 	parameterNoticePendingText      strings.Builder
 }
@@ -208,9 +211,10 @@ func (s *cursorSSEStream) next() (err error) {
 			// 拼接；命中即扣留本帧正文，但继续读到 usage 帧，让下方 s.done 处的兜底判定
 			// 返回终态错误——既不让错误话术当正文发布，又保留完整 usage 取证。
 			//
-			// 跨帧加固：上游可能把拒绝模板拆成多帧。只要累积文本"仍可能是模板前缀"
-			// 就暂扣、不 emit 任何字节；与模板分叉则一次性放行全部缓冲（不丢字）；
-			// 完整命中则永久扣留。判定用原始文本（含 <think>），与 matcher 同口径。
+			// 跨帧加固：上游可能把拒绝模板拆成多帧。只要累积文本"仍可能补成合法拒绝
+			// 通知"就暂扣、不 emit 任何字节；一旦不可能匹配则一次性放行全部缓冲
+			// （不丢字）。严格整条判定留给 s.done 终态。判定用原始文本（含 <think>），
+			// 与 matcher 同口径。
 			s.bufferParameterNotice(ev.Reasoning, safeText)
 			if !s.parameterNoticeHold {
 				// 双通道发射：思考走 reasoning_content，正文走 content，二者都即时到达。
@@ -228,9 +232,9 @@ func (s *cursorSSEStream) next() (err error) {
 		if err := cursorMatchParameterUnsupported(s.parser.httpRawContent()); err != nil {
 			return err
 		}
-		// 收尾仍未确认拒绝（疑似前缀但后缀没凑齐 / 最后一帧才分叉）：
-		// 放行扣留的正文，绝不丢字。完整命中已在上面 return，永久扣留。
-		if s.parameterNoticeHold && !s.parameterNoticeConfirmed {
+		// 未严格命中拒绝：放行扣留的正文，绝不丢字。
+		// 命中已在上面 return（缓冲丢弃，拒绝话术不进正文）。
+		if s.parameterNoticeHold {
 			s.parameterNoticeHold = false
 			s.flushParameterNoticePending()
 		}
@@ -262,6 +266,12 @@ func (s *cursorSSEStream) next() (err error) {
 				// 挂死。只清解析器本地归属计数，不碰 cursorToolDelegations（封口
 				// 记录按代维护、续轮开新批，见 TestCursorBatchSealedBatchNotReused）。
 				s.parser.resetBatchGeneration()
+				// 交接前放行本轮暂扣的疑似拒绝前缀正文：beginHTTPTurn 会重置 HTTP
+				// 文本边界，暂扣内容若不在此刻交付，就会滞留在续轮或永久丢失。
+				if s.parameterNoticeHold {
+					s.parameterNoticeHold = false
+					s.flushParameterNoticePending()
+				}
 				s.parser.beginHTTPTurn()
 			} else {
 				// 交接判定处 sealable 失败：仅记录原因、不改变任何控制流——仍不交接、不
@@ -357,39 +367,95 @@ func (s *cursorSSEStream) next() (err error) {
 	return nil
 }
 
-// cursorParameterNoticePrefixPossible 判定 acc 与参数拒绝模板是否仍"互为前缀"：
-// acc 是模板的前缀（模板尚未凑齐），或模板是 acc 的前缀（模板已凑齐、动态后缀待定）。
-// 两者都不成立说明累积文本已与模板分叉，被扣留的缓冲必须放行。
-func cursorParameterNoticePrefixPossible(acc string) bool {
-	if acc == "" {
+// cursorParameterNoticeStillPossible 判定累计原始文本 raw 继续追加帧后是否**还可能**
+// 构成一条严格的"参数暂不支持"拒绝通知。口径与 cursorMatchParameterUnsupported /
+// cursorParameterNoticeEventID 完全一致：固定模板 + 可选的 "[8] (<事件号>)" 后缀。
+//
+// 只要仍"可能"就暂扣；一旦不可能（模板已破或后缀偏离合法形状）立即放行，绝不丢字。
+func cursorParameterNoticeStillPossible(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
 		return true
 	}
-	return strings.HasPrefix(cursorParameterNoticeTemplate, acc) ||
-		strings.HasPrefix(acc, cursorParameterNoticeTemplate)
+	if strings.HasPrefix(cursorParameterNoticeTemplate, trimmed) {
+		// 模板尚未拼完，后续帧可能补齐。
+		return true
+	}
+	if !strings.HasPrefix(trimmed, cursorParameterNoticeTemplate) {
+		return false
+	}
+	// 模板已完整：剩余部分必须仍是合法事件号的前缀（逐帧拼凑中也算可能）。
+	rest := strings.TrimSpace(strings.TrimPrefix(trimmed, cursorParameterNoticeTemplate))
+	return cursorParameterNoticeEventIDPrefixPossible(rest)
 }
 
-// bufferParameterNotice 在"疑似拒绝前缀"窗口内扣留文本增量：
-//   - 已确认拒绝：永久扣留后续所有文本（含后缀与尾巴），绝不交付用户；
-//   - 完整命中模板：转为已确认，连同此前缓冲的前缀帧一并扣留；
-//   - 仍是模板前缀：继续扣留，等后续帧确认；
-//   - 已分叉：一次性放行全部缓冲，本帧也恢复按正常正文发射。
+// cursorParameterNoticeEventIDPrefixPossible 判定 rest 是否可能是
+// cursorParameterNoticeEventID 接受的格式的前缀。语法与真解析器同源：
+// 可选 "[8]" 标记 + 可选 '(' + 13 位数字 + '-' + 8 位十六进制 + ')'。
+func cursorParameterNoticeEventIDPrefixPossible(rest string) bool {
+	rest = strings.TrimSpace(rest)
+	if rest == "" {
+		return true
+	}
+	// "[8]" 标记本身可能只到了一半，例如 "[" 或 "[8"。
+	if strings.HasPrefix("[8]", rest) {
+		return true
+	}
+	if strings.HasPrefix(rest, "[8]") {
+		rest = strings.TrimSpace(strings.TrimPrefix(rest, "[8]"))
+		if rest == "" {
+			return true
+		}
+	}
+	i := 0
+	if i < len(rest) {
+		if rest[i] != '(' {
+			return false
+		}
+		i++
+	}
+	for n := 0; n < 13; n++ {
+		if i >= len(rest) {
+			return true
+		}
+		c := rest[i]
+		if c < '0' || c > '9' {
+			return false
+		}
+		i++
+	}
+	if i >= len(rest) {
+		return true
+	}
+	if rest[i] != '-' {
+		return false
+	}
+	i++
+	for n := 0; n < 8; n++ {
+		if i >= len(rest) {
+			return true
+		}
+		c := rest[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+		i++
+	}
+	if i >= len(rest) {
+		return true
+	}
+	return rest[i] == ')' && i+1 == len(rest)
+}
+
+// bufferParameterNotice 在"疑似拒绝通知"窗口内扣留文本增量：
+//   - 累计文本仍可能补成合法拒绝通知（模板前缀 / 模板+合法事件号前缀）：继续扣留；
+//   - 已与模板分叉（模板后跟其它内容 / 后缀偏离合法形状）：一次性放行全部缓冲，
+//     本帧也恢复按正常正文发射，不丢字、不重播；
+//   - 严格整条匹配只在 s.done 终态判定，命中才丢弃缓冲并返回拒绝错误。
 //
 // 判定用 httpRawContent()（原始文本、按 HTTP 边界切片），与完整 matcher 同口径。
 func (s *cursorSSEStream) bufferParameterNotice(reasoning, text string) {
-	if s.parameterNoticeConfirmed {
-		s.parameterNoticePendingReasoning.WriteString(reasoning)
-		s.parameterNoticePendingText.WriteString(text)
-		return
-	}
-	raw := strings.TrimSpace(s.parser.httpRawContent())
-	if errors.Is(cursorMatchParameterUnsupported(raw), ErrCursorUpstreamParameterUnsupported) {
-		s.parameterNoticeConfirmed = true
-		s.parameterNoticeHold = true
-		s.parameterNoticePendingReasoning.WriteString(reasoning)
-		s.parameterNoticePendingText.WriteString(text)
-		return
-	}
-	if cursorParameterNoticePrefixPossible(raw) {
+	if cursorParameterNoticeStillPossible(s.parser.httpRawContent()) {
 		s.parameterNoticeHold = true
 		s.parameterNoticePendingReasoning.WriteString(reasoning)
 		s.parameterNoticePendingText.WriteString(text)
