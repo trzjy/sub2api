@@ -5,8 +5,10 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 
@@ -248,4 +250,241 @@ func TestRejectDumpStillRedactsStructuredSecrets(t *testing.T) {
 	headers, ok := out["headers"].(map[string]any)
 	require.True(t, ok)
 	require.Equal(t, cursorRejectDumpRedacted, headers["Authorization"])
+}
+
+// ---------------------------------------------------------------------------
+// 会话序列取证（SUB2API_CURSOR_SEQUENCE_DUMP）
+// ---------------------------------------------------------------------------
+
+func sessionSequenceReq(rawBody string) *CursorExecutionRequest {
+	return &CursorExecutionRequest{
+		Chat:     rejectDumpTestChat("session sequence body"),
+		RawBody:  []byte(rawBody),
+		Model:    "deepseek-flash",
+		Protocol: cursorProtocolResponses,
+	}
+}
+
+func sessionSequenceSessionsDir(root string) string {
+	return filepath.Join(root, cursorSequenceDumpDirName)
+}
+
+func sessionSequenceListDirs(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+func sessionSequenceListJSON(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+func TestSessionSequenceGroupsByPromptCacheKey(t *testing.T) {
+	dir := t.TempDir()
+	overrideRejectDumpDirForTest(t, dir)
+	t.Setenv(cursorSequenceDumpEnv, "1")
+
+	// 同一会话键的连续 3 个请求（模拟同一 Codex CLI 会话的连续重试），
+	// 每次 input 前缀不同——这正是单条 raw_body 无法复现的会话演进。
+	rawBodies := []string{
+		`{"model":"deepseek-flash","prompt_cache_key":"session-508308c5-aaaa","input":[{"type":"message","role":"user","content":"turn1"}]}`,
+		`{"model":"deepseek-flash","prompt_cache_key":"session-508308c5-aaaa","input":[{"type":"reasoning","summary":[{"text":"r1"}]},{"type":"message","role":"user","content":"turn2"}]}`,
+		`{"model":"deepseek-flash","prompt_cache_key":"session-508308c5-aaaa","input":[{"type":"reasoning","summary":[{"text":"r1"}]},{"type":"message","role":"user","content":"turn3"}]}`,
+	}
+	for i, raw := range rawBodies {
+		ctx := context.WithValue(context.Background(), ctxkey.RequestID, fmt.Sprintf("req-%08d", i))
+		maybeDumpCursorSessionRequest(ctx, sessionSequenceReq(raw), 1001)
+	}
+
+	sessionDirs := sessionSequenceListDirs(t, sessionSequenceSessionsDir(dir))
+	require.Equal(t, []string{"session-508308c5-aaaa"}, sessionDirs, "同一 prompt_cache_key 必须落盘到同一会话目录")
+
+	files := sessionSequenceListJSON(t, filepath.Join(sessionSequenceSessionsDir(dir), "session-508308c5-aaaa"))
+	require.Len(t, files, 3, "连续 3 个请求应各落一个文件")
+	for i, name := range files {
+		require.True(t, strings.HasPrefix(name, fmt.Sprintf("%06d-", i+1)), "序号应按落盘顺序递增: %s", name)
+		raw, err := os.ReadFile(filepath.Join(sessionSequenceSessionsDir(dir), "session-508308c5-aaaa", name))
+		require.NoError(t, err)
+		require.True(t, json.Valid(raw))
+		var payload map[string]any
+		require.NoError(t, json.Unmarshal(raw, &payload))
+		require.Equal(t, "session-508308c5-aaaa", payload["session_key"])
+		require.Equal(t, float64(1001), payload["account_id"])
+		require.Equal(t, "responses", payload["inbound_protocol"])
+		rb, ok := payload["raw_body"].(map[string]any)
+		require.True(t, ok)
+		require.Contains(t, rb, "input", "raw_body 必须保留原始 input 数组以便重放演进")
+	}
+	// 第二个请求起出现 reasoning item，必须原文落盘（顶层无 reasoning 参数的根因证据）。
+	second, err := os.ReadFile(filepath.Join(sessionSequenceSessionsDir(dir), "session-508308c5-aaaa", files[1]))
+	require.NoError(t, err)
+	require.Contains(t, string(second), "reasoning")
+	require.Contains(t, string(second), "turn2")
+}
+
+func TestSessionSequenceDifferentKeysSeparateDirs(t *testing.T) {
+	dir := t.TempDir()
+	overrideRejectDumpDirForTest(t, dir)
+	t.Setenv(cursorSequenceDumpEnv, "1")
+
+	raws := []string{
+		`{"prompt_cache_key":"session-A","input":[]}`,
+		`{"prompt_cache_key":"session-B","input":[]}`,
+		`{"prompt_cache_key":"session-A","input":[]}`,
+	}
+	for i, raw := range raws {
+		ctx := context.WithValue(context.Background(), ctxkey.RequestID, fmt.Sprintf("multi-%08d", i))
+		maybeDumpCursorSessionRequest(ctx, sessionSequenceReq(raw), 7)
+	}
+
+	require.Equal(t, []string{"session-A", "session-B"}, sessionSequenceListDirs(t, sessionSequenceSessionsDir(dir)))
+	require.Len(t, sessionSequenceListJSON(t, filepath.Join(sessionSequenceSessionsDir(dir), "session-A")), 2)
+	require.Len(t, sessionSequenceListJSON(t, filepath.Join(sessionSequenceSessionsDir(dir), "session-B")), 1)
+}
+
+func TestSessionSequenceRejectMarkerAndSessionKey(t *testing.T) {
+	dir := t.TempDir()
+	overrideRejectDumpDirForTest(t, dir)
+	t.Setenv(cursorRejectDumpEnv, "1")
+	t.Setenv(cursorSequenceDumpEnv, "1")
+
+	raw := `{"model":"deepseek-flash","prompt_cache_key":"session-marker-01","input":[{"type":"message","role":"user","content":"hi"}]}`
+	req := sessionSequenceReq(raw)
+	ctx := context.WithValue(context.Background(), ctxkey.RequestID, "marker-req-01")
+	maybeDumpCursorSessionRequest(ctx, req, 1009)
+	maybeDumpCursorRejectedRequest(ctx, req, 1009, "upstream-deepseek-flash")
+
+	// 单条 dump 仍在根目录，格式向后兼容，仅新增 session_key 顶层字段。
+	var single []string
+	for _, e := range mustReadDir(t, dir) {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
+			single = append(single, e.Name())
+		}
+	}
+	require.Len(t, single, 1, "单条拒绝 dump 仍落在根目录")
+	var payload map[string]any
+	require.NoError(t, json.Unmarshal(mustReadFile(t, filepath.Join(dir, single[0])), &payload))
+	require.Equal(t, "session-marker-01", payload["session_key"])
+	require.Equal(t, "upstream-deepseek-flash", payload["model"])
+	require.Equal(t, "marker-req-01", payload["request_id"])
+	require.Equal(t, "responses", payload["inbound_protocol"], "既有字段不得被改动")
+
+	// marker 为 JSONL：每次拒绝追加一行，含时间戳/request_id/model/account_id/session_key。
+	markerPath := filepath.Join(sessionSequenceSessionsDir(dir), "session-marker-01", cursorSequenceRejectMarkerName)
+	lines := strings.Split(strings.TrimSpace(string(mustReadFile(t, markerPath))), "\n")
+	require.Len(t, lines, 1)
+	var event map[string]any
+	require.NoError(t, json.Unmarshal([]byte(lines[0]), &event))
+	require.Equal(t, "REJECTED", event["marker"])
+	require.Equal(t, "session-marker-01", event["session_key"])
+	require.Equal(t, "marker-req-01", event["request_id"])
+	require.Equal(t, "upstream-deepseek-flash", event["model"])
+	require.Equal(t, float64(1009), event["account_id"])
+	require.NotEmpty(t, event["captured_at"])
+}
+
+func TestSessionSequenceRetainsOnlyLatest20(t *testing.T) {
+	dir := t.TempDir()
+	overrideRejectDumpDirForTest(t, dir)
+	t.Setenv(cursorSequenceDumpEnv, "1")
+
+	key := "session-trim-20"
+	raw := fmt.Sprintf(`{"prompt_cache_key":%q,"input":[]}`, key)
+	for i := 0; i < 25; i++ {
+		ctx := context.WithValue(context.Background(), ctxkey.RequestID, fmt.Sprintf("trim-%08d", i))
+		maybeDumpCursorSessionRequest(ctx, sessionSequenceReq(raw), 3)
+	}
+
+	sessionDir := filepath.Join(sessionSequenceSessionsDir(dir), key)
+	files := sessionSequenceListJSON(t, sessionDir)
+	require.Len(t, files, cursorSequenceMaxFiles, "每个会话目录最多保留 20 个请求文件")
+	require.True(t, strings.HasPrefix(files[0], "000006-"), "最旧的 5 个应被删除: %s", files[0])
+	require.True(t, strings.HasPrefix(files[len(files)-1], "000025-"), "最新一个应保留: %s", files[len(files)-1])
+}
+
+func TestSessionSequenceSanitizesPathTraversal(t *testing.T) {
+	dir := t.TempDir()
+	overrideRejectDumpDirForTest(t, dir)
+	t.Setenv(cursorSequenceDumpEnv, "1")
+
+	key := "../../etc/passwd"
+	raw := fmt.Sprintf(`{"prompt_cache_key":%q,"input":[]}`, key)
+	ctx := context.WithValue(context.Background(), ctxkey.RequestID, "traverse-01")
+	maybeDumpCursorSessionRequest(ctx, sessionSequenceReq(raw), 1)
+
+	safe := sanitizeCursorSessionKey(key)
+	require.Equal(t, "______etc_passwd", safe)
+	require.Equal(t, []string{safe}, sessionSequenceListDirs(t, sessionSequenceSessionsDir(dir)),
+		"路径穿越字符必须被替换为安全字符，且只能落在 sessions/ 下")
+	require.NoDirExists(t, filepath.Join(dir, "etc"), "不得逃逸出 sessions 目录")
+	require.Equal(t, []string{cursorSequenceDumpDirName}, sessionSequenceListDirs(t, dir),
+		"落盘根目录下只应有 sessions 一个子目录，不得因路径穿越创建其它目录")
+
+	files := sessionSequenceListJSON(t, filepath.Join(sessionSequenceSessionsDir(dir), safe))
+	require.Len(t, files, 1)
+	var payload map[string]any
+	require.NoError(t, json.Unmarshal(mustReadFile(t, filepath.Join(sessionSequenceSessionsDir(dir), safe, files[0])), &payload))
+	require.Equal(t, key, payload["session_key"], "脱敏后的目录名不影响原始 session_key 的关联")
+
+	// 超长键截断（防超长文件名）。
+	longKey := strings.Repeat("a", 200)
+	require.Len(t, sanitizeCursorSessionKey(longKey), cursorSessionKeyMaxLen)
+}
+
+func TestSessionSequenceDisabledByDefault(t *testing.T) {
+	dir := t.TempDir()
+	overrideRejectDumpDirForTest(t, dir)
+	t.Setenv(cursorSequenceDumpEnv, "")
+
+	raw := `{"prompt_cache_key":"session-disabled","input":[]}`
+	ctx := context.WithValue(context.Background(), ctxkey.RequestID, "disabled-01")
+	maybeDumpCursorSessionRequest(ctx, sessionSequenceReq(raw), 1)
+	require.NoDirExists(t, sessionSequenceSessionsDir(dir), "开关关闭时不得创建 sessions 目录")
+}
+
+func TestSessionSequenceFallbackKeyWithoutPromptCacheKey(t *testing.T) {
+	dir := t.TempDir()
+	overrideRejectDumpDirForTest(t, dir)
+	t.Setenv(cursorSequenceDumpEnv, "1")
+
+	// 非 responses 入站或缺失 prompt_cache_key：回退 APIKeyID+model 分组。
+	req := sessionSequenceReq(`{"model":"deepseek-flash","input":[]}`)
+	req.Identity.APIKeyID = 4242
+	ctx := context.WithValue(context.Background(), ctxkey.RequestID, "fallback-01")
+	maybeDumpCursorSessionRequest(ctx, req, 1)
+
+	require.Equal(t, "key4242-deepseek-flash", sanitizeCursorSessionKey(cursorRejectDumpSessionKey(req)))
+	require.Equal(t, []string{"key4242-deepseek-flash"}, sessionSequenceListDirs(t, sessionSequenceSessionsDir(dir)))
+}
+
+func mustReadDir(t *testing.T, dir string) []os.DirEntry {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	return entries
+}
+
+func mustReadFile(t *testing.T, path string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	return raw
 }

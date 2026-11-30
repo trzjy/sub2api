@@ -449,6 +449,11 @@ func (s *CursorExecutionService) Execute(
 		return nil, newCursorRequestError(http.StatusInternalServerError, infraerrors.CursorExecInternalError, "typed chat completions request missing")
 	}
 
+	// 默认关闭的会话序列取证钩子：仅在 SUB2API_CURSOR_SEQUENCE_DUMP=1 时把本次
+	// 请求的脱敏 raw_body 按会话键落盘，供拒绝时按时间顺序重放整个会话演进。
+	// 失败只 warn，不改主流程；关闭时只一次 Getenv+比较，零行为变化。
+	maybeDumpCursorSessionRequest(ctx, req, account.ID)
+
 	// §25.17.4（A08）行 5 的准入断言在 2026-11-07 随五道闸退役：
 	// Cursor 执行分支不再因为"声明了续轮却没有可重建的完整历史"返回 400。
 	//
