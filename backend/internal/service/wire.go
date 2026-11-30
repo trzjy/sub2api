@@ -114,8 +114,29 @@ func ProvideOpenAIGatewayService(
 		// 把账号置为临时不可调度——与额度耗尽/限流同型，但 reason 为 cursor_key_rejected，
 		// 换号链据此识别「拒钥」终态。装配形状照既有三个 cursor 回调一致。
 		cursorExecution.SetAccountKeyRejectedHandler(svc.tempUndisableCursorCredential)
+		// 参数拒绝（上游抽风）后台恢复探测：只在确实换号时排程，用户请求不等待。
+		// 与上面三个 cursor 回调同型，但复用账号恢复探测通道而非停号原语。
+		cursorExecution.SetAccountRejectProbeHandler(svc.scheduleCursorParameterRejectProbe)
 	}
 	return svc
+}
+
+// scheduleCursorParameterRejectProbe 是 CursorExecutionService 的「参数拒绝后台探测」回调实现。
+//
+// 只用装配层持有的 accountRepo，执行层不碰仓储。类型断言取窄面 accountRecoveryRepository
+// （与 RateLimitService.registerAccountScopedStop 同口径），实际排程复用
+// RegisterCursorParameterRejectProbe：写 probe_due_at=now + transient transport 分量，
+// 由现有 15s RunRecoveryChannel 扫描执行并自动回池；leader 锁 / 单账号锁 / 并发上限
+// 全部沿用现有通道，不新增高频轮询，不打爆上游。
+func (s *OpenAIGatewayService) scheduleCursorParameterRejectProbe(ctx context.Context, accountID int64, reason string) error {
+	if s == nil || s.accountRepo == nil || accountID <= 0 {
+		return nil
+	}
+	repo, ok := s.accountRepo.(accountRecoveryRepository)
+	if !ok {
+		return fmt.Errorf("account repository does not support recovery probe (account %d)", accountID)
+	}
+	return RegisterCursorParameterRejectProbe(ctx, repo, accountID, reason)
 }
 
 // ProvideCursorAutoEntryService 构造唯一的额度 lookup 解析/写入服务（§25.14-A 缺项 6）。

@@ -246,6 +246,16 @@ type CursorExecutionService struct {
 	// 本回调由装配层注入 OpenAIGatewayService.tempUndisableCursorCredential 的实现
 	// （内部只转接 accountRepo.SetError），执行层不持有仓储。未注入（nil）时安全 no-op。
 	accountKeyRejectedHandler func(ctx context.Context, accountID int64, reason string)
+	// accountRejectProbeHandler 是「上游参数拒绝后排程后台恢复探测」回调（用户请求与
+	// 探测恢复隔离）。
+	//
+	// 拒绝话术是上游瞬时状态（铁证：同字节请求隔 10 秒一拒一成），账号本身没坏；用户
+	// 请求仍走既有换号逻辑，本回调只在**确实换号**时由装配层把该账号排程到后台恢复探测
+	// （复用 SetTransportRecoveryStop 的 transient 分量 + probe_due_at，由现有 15s
+	// RunRecoveryChannel 扫描捞到并自动回池），不阻塞、不改变用户请求的错误链。
+	// 返回 error（含 panic）只记 Warn，绝不改变 Execute 的错误类型与换号语义；
+	// 未注入（nil）时安全 no-op，行为与本卡之前完全一致。
+	accountRejectProbeHandler func(ctx context.Context, accountID int64, reason string) error
 }
 
 // cursorWaitingToolsIdleTimeout 是 waiting_tools 状态允许的最长静默时间（方案 §2.5）。
@@ -297,6 +307,17 @@ func (s *CursorExecutionService) SetAccountKeyRejectedHandler(fn func(ctx contex
 		return
 	}
 	s.accountKeyRejectedHandler = fn
+}
+
+// SetAccountRejectProbeHandler 注入「参数拒绝后排程后台恢复探测」回调。
+//
+// 与 SetAccountExhaustedHandler 同型，但多一个 error 返回：排程失败（仓储不可用、写库
+// 报错等）必须能被本层记 Warn，而不是被吞掉——用户主流程仍不受影响。
+func (s *CursorExecutionService) SetAccountRejectProbeHandler(fn func(ctx context.Context, accountID int64, reason string) error) {
+	if s == nil {
+		return
+	}
+	s.accountRejectProbeHandler = fn
 }
 
 // NewCursorExecutionService 构造唯一执行部件。
@@ -429,8 +450,9 @@ func isCursorErrorOpenAICode(code string) bool {
 // 仅在「未发布正文 && 未交付工具批」时叠加；否则原样返回，禁止 mid-stream 换号。
 // 关键契约：不得用 &UpstreamFailoverError{...} 整体替换 err——用 errors.Join 同时保留
 // 两条链，errors.As(err, &fe) 拿到换号语义，errors.Is(err, ErrCursorUpstreamParameterUnsupported)
-// 仍成立，维持「不结算 usage / 不当成功回复」语义。不调任何停号/冷却回调（拒绝是上游
-// 瞬时状态，不是账号坏了）。日志只记固定安全字段，不落上游原文/模板原文/凭据。
+// 仍成立，维持「不结算 usage / 不当成功回复」语义。本层不调任何停号/冷却回调（拒绝是
+// 上游瞬时状态，不是账号坏了）；仅在确实换号时通过独立回调把账号排程到**后台恢复探测**，
+// 与用户请求路径完全隔离。日志只记固定安全字段，不落上游原文/模板原文/凭据。
 //
 // 两条日志语义严格区分（外审 must-fix）：
 //   - detected：只要看到拒绝话术就记，含门禁字段，但不代表换号；
@@ -438,7 +460,7 @@ func isCursorErrorOpenAICode(code string) bool {
 //
 // 旧实现只有一条 failover 且记在门禁检查之前，正文已发布（不换号）时也会出现，
 // 被误读成"已换号"。
-func cursorParameterUnsupportedFailover(err error, session *cursorSessionRecord, account *Account, ctx context.Context, originalModel string) error {
+func (s *CursorExecutionService) cursorParameterUnsupportedFailover(err error, session *cursorSessionRecord, account *Account, ctx context.Context, originalModel string) error {
 	fields := []zap.Field{
 		zap.Int64("account_id", account.ID),
 		zap.Bool("body_published", session.bodyPublished),
@@ -457,6 +479,9 @@ func cursorParameterUnsupportedFailover(err error, session *cursorSessionRecord,
 			ClientMessage:     infraerrors.CursorExecModelUnavailable,
 		}, err)
 		cursorPhaseLog(ctx, zapcore.WarnLevel, "cursor_unsupported_model_parameters_failover", originalModel, fields...)
+		// 用户请求与探测恢复隔离：换号已决定，后台排程一次恢复探测确认账号是否恢复。
+		// 与 failover 日志同门禁——mid-stream 状态不排程，避免污染探测通道。
+		s.notifyAccountRejectProbe(ctx, account.ID, "upstream_rejected_model_parameters", originalModel)
 	}
 	return err
 }
@@ -807,7 +832,7 @@ func (s *CursorExecutionService) Execute(
 		// 原样返回。日志只记固定安全字段，绝不落上游原文/模板原文/凭据。
 		var upe *CursorParameterUnsupportedError
 		if errors.As(err, &upe) {
-			err = cursorParameterUnsupportedFailover(err, session, account, ctx, originalModel)
+			err = s.cursorParameterUnsupportedFailover(err, session, account, ctx, originalModel)
 			return
 		}
 		// 上游对本账号回吐「非业务码」的终态错误（Connect 传输码：internal / unknown /
@@ -1366,6 +1391,25 @@ func (s *CursorExecutionService) notifyAccountExhausted(ctx context.Context, acc
 		}
 	}()
 	s.accountExhaustedHandler(ctx, accountID, reason)
+}
+
+// notifyAccountRejectProbe 调用装配层注入的后台探测排程回调（未注入时 no-op）。
+// 排程是旁路副作用：error 与 panic 都只记 Warn，任何异常都不得改变主链路的错误链与
+// 换号语义，也不得阻塞用户请求。
+func (s *CursorExecutionService) notifyAccountRejectProbe(ctx context.Context, accountID int64, reason, originalModel string) {
+	if s == nil || s.accountRejectProbeHandler == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			cursorPhaseLog(ctx, zapcore.WarnLevel, "cursor_account_reject_probe_handler_panic", originalModel,
+				zap.Int64("account_id", accountID), zap.Any("panic", r))
+		}
+	}()
+	if err := s.accountRejectProbeHandler(ctx, accountID, reason); err != nil {
+		cursorPhaseLog(ctx, zapcore.WarnLevel, "cursor_account_reject_probe_schedule_failed", originalModel,
+			zap.Int64("account_id", accountID), zap.Error(err))
+	}
 }
 
 // finishHTTPOutput 收尾本 HTTP 的写出。

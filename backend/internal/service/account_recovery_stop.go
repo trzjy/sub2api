@@ -145,3 +145,39 @@ func buildAccountRecoveryReasonJSON(mode string, statusCode int, responseBody []
 	}
 	return string(raw)
 }
+
+// RegisterCursorParameterRejectProbe 在 Cursor 上游参数拒绝换号后，为账号排程一次后台
+// 恢复探测（用户请求与探测恢复隔离）。
+//
+// 只写 probe_due_at（due=now，下一轮 15s RunRecoveryChannel 即捞到）与 transport 恢复
+// 分量（mode=transient），不新增探测周期、不新增并发配额；全局 leader 锁、单账号锁、
+// 并发上限（cursor=4）全部沿用现有通道。until 与 due 同口径=now，不额外延长停调时长：
+// 账号仅因 probe_due_at 非空而暂不调度，探测成功清分量后自动回池。
+//
+// 复用 SetTransportRecoveryStop 原语而非自写 SQL：它把 extra.account_recovery_probe 与
+// accounts.probe_due_at 在同一条 UPDATE 内维护，代际 gen 由序列生成，失败重排由
+// RunRecoveryChannel 按 transient cadence（30s）处理。被其他活跃停调接管时零写入、
+// 不报错——那路停调自己会走恢复，不重复排程。
+func RegisterCursorParameterRejectProbe(ctx context.Context, repo accountRecoveryRepository, accountID int64, reason string) error {
+	if repo == nil || accountID <= 0 {
+		return nil
+	}
+	now := time.Now()
+	state := TempUnschedState{
+		TriggeredAtUnix: now.Unix(),
+		UntilUnix:       now.Unix(),
+		MatchedKeyword:  "cursor_parameter_reject",
+		ErrorMessage:    reason,
+		Source:          accountRecoveryProbeSource,
+		RecoveryMode:    recoveryModeTransient,
+	}
+	raw, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	// applied=false 表示被其他活跃停调接管：不覆盖、不报错，那路停调自己会走恢复。
+	if _, err := repo.SetTransportRecoveryStop(ctx, accountID, now, now, recoveryModeTransient, string(raw)); err != nil {
+		return err
+	}
+	return nil
+}

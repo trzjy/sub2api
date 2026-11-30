@@ -137,7 +137,7 @@ func TestCursorRejectFailoverBlockedAfterBodyOrBatch(t *testing.T) {
 			session := &cursorSessionRecord{}
 			session.bodyPublished = tc.body
 			session.deliveredBatchSeq = tc.batches
-			err := cursorParameterUnsupportedFailover(baseErr, session, acc, ctx, "cursor-sonnet")
+			err := (&CursorExecutionService{}).cursorParameterUnsupportedFailover(baseErr, session, acc, ctx, "cursor-sonnet")
 			require.ErrorIs(t, err, ErrCursorUpstreamParameterUnsupported, "原错误链必须保留")
 			var fe *UpstreamFailoverError
 			got := errors.As(err, &fe)
