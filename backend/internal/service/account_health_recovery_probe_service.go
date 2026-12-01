@@ -1410,6 +1410,13 @@ func (p *AccountHealthRecoveryProbeService) runCursorConnectProbeForModel(ctx co
 		// 降级（无可构造的安全探测面）：保持停调，等冷却到期。
 		return false, err
 	}
+	// 参数不支持拒绝话术是 HTTP 200 + 一段非空正文，旧判据只看非空 ⇒ 把抽风当成功，
+	// 账号被放回来后用户再撞、反复循环。复用既有严格匹配器识别，并以固定模板前缀兜底
+	// 探针侧 text（流帧聚合）与正常响应侧的格式差异——探针只需识别"这段是拒绝话术"，
+	// 不追求整条严格匹配。命中按探测失败处理（保持停调、走既有重排），不触发换号。
+	if cursorMatchParameterUnsupported(text) != nil || strings.HasPrefix(strings.TrimSpace(text), cursorParameterNoticeTemplate) {
+		return false, nil
+	}
 	// 成功判定：HTTP 200 且解析出非空文本帧（与账号测试同口径）。
 	return status == http.StatusOK && strings.TrimSpace(text) != "", nil
 }
