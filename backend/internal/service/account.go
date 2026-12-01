@@ -239,28 +239,6 @@ func (a *Account) IsParkedPendingDevinQuotaRecovery() bool {
 	return state.MatchedKeyword == devinUpstreamQuotaExhaustedMarker
 }
 
-// cursorUpstreamQuotaExhaustedMarker 是 Cursor 额度耗尽停调 marker 的唯一字面量定义。
-const cursorUpstreamQuotaExhaustedMarker = "cursor_upstream_quota_exhausted"
-
-// CursorUpstreamQuotaExhaustedMarker 是 Cursor 额度耗尽停调的 marker 值，
-// 与包内常量 cursorUpstreamQuotaExhaustedMarker 同源（单一字面量定义）。
-const CursorUpstreamQuotaExhaustedMarker = cursorUpstreamQuotaExhaustedMarker
-
-// IsParkedPendingCursorQuotaRecovery 报告账号是否因 Cursor 额度耗尽而处于
-// 「等待探针恢复」的持续停调。该状态由 TempUnschedulableReason 中的 marker
-// 决定，与 temp_unschedulable_until 是否到期无关；唯一解除路径是探针连续成功
-// 后清除停调（marker 随之消失）。
-func (a *Account) IsParkedPendingCursorQuotaRecovery() bool {
-	if a == nil || a.Platform != PlatformCursor || a.TempUnschedulableReason == "" {
-		return false
-	}
-	var state TempUnschedState
-	if err := json.Unmarshal([]byte(a.TempUnschedulableReason), &state); err != nil {
-		return false
-	}
-	return state.MatchedKeyword == cursorUpstreamQuotaExhaustedMarker
-}
-
 // DevinQuotaExhaustedInfo 返回 Devin 额度耗尽停调的窗口归因、真实文案与触发时间。
 // 第三/四个返回值分别是触发时间（Unix 秒）与上游原始文案；没有 marker 或解析
 // 失败时全部返回零值，调用方不得据此宣称额度耗尽。
@@ -296,9 +274,6 @@ func (a *Account) IsSchedulable() bool {
 		return false
 	}
 	if a.IsParkedPendingDevinQuotaRecovery() {
-		return false
-	}
-	if a.IsParkedPendingCursorQuotaRecovery() {
 		return false
 	}
 	if a.SupportsAccountQuota() && a.IsQuotaExceeded() {

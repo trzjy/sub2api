@@ -86,48 +86,6 @@ type GeminiMessagesCompatService struct {
 	cursorExecution *CursorExecutionService
 }
 
-
-
-
-// cursorQuotaExhaustedProbeWindow 是 Cursor 额度耗尽后下次探测的短重试窗口；
-// 到期由仓储 marker 谓词保留探针扫描资格，唯一解除靠探针连续成功。
-const cursorQuotaExhaustedProbeWindow = 10 * time.Minute
-
-// parkCursorUpstreamQuotaExhausted 把 Cursor 上游额度耗尽写成带 marker 的停调，
-// 交由既有探针恢复机制探通回池。写入用脱离请求 ctx 的独立超时，避免客户端
-// 断连导致停调丢失；写入失败只告警，不吞掉主请求的换号错误。
-func (s *GeminiMessagesCompatService) parkCursorUpstreamQuotaExhausted(
-	ctx context.Context,
-	account *Account,
-	respBody []byte,
-	statusCode int,
-	model string,
-) {
-	if s == nil || account == nil || s.accountRepo == nil {
-		return
-	}
-	now := time.Now()
-	until := now.Add(cursorQuotaExhaustedProbeWindow)
-	state := TempUnschedState{
-		UntilUnix:       until.Unix(),
-		TriggeredAtUnix: now.Unix(),
-		StatusCode:      statusCode,
-		MatchedKeyword:  CursorUpstreamQuotaExhaustedMarker,
-		ErrorMessage:    strings.TrimSpace(sanitizeUpstreamErrorMessage(extractUpstreamErrorMessage(respBody))),
-		Model:           model,
-	}
-	payload, err := json.Marshal(state)
-	if err != nil {
-		log.Printf("[Cursor] quota_exhausted_park_marshal_failed account=%d error=%v", account.ID, err)
-		return
-	}
-	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), openAIAccountStateUpdateTimeout)
-	defer cancel()
-	if err := s.accountRepo.SetTempUnschedulable(writeCtx, account.ID, until, string(payload)); err != nil {
-		log.Printf("[Cursor] quota_exhausted_park_write_failed account=%d error=%v", account.ID, err)
-	}
-}
-
 func (s *GeminiMessagesCompatService) readUpstreamErrorBody(resp *http.Response) []byte {
 	if resp == nil || resp.Body == nil {
 		return nil
@@ -1346,7 +1304,6 @@ func (s *GeminiMessagesCompatService) forwardCursorOpenAICompatibleMessages(
 	if resp.StatusCode >= 400 {
 		respBody := s.readUpstreamErrorBody(resp)
 		if resp.StatusCode == http.StatusForbidden && isCursorUpstreamQuotaInsufficient403(account, extractUpstreamErrorMessage(respBody), respBody) {
-			s.parkCursorUpstreamQuotaExhausted(ctx, account, respBody, resp.StatusCode, mappedModel)
 			return nil, &UpstreamFailoverError{
 				StatusCode:        http.StatusForbidden,
 				ResponseBody:      respBody,
@@ -4960,7 +4917,6 @@ func (s *GeminiMessagesCompatService) forwardCursorOpenAICompatibleNative(
 	if resp.StatusCode >= 400 {
 		respBody := s.readUpstreamErrorBody(resp)
 		if resp.StatusCode == http.StatusForbidden && isCursorUpstreamQuotaInsufficient403(account, extractUpstreamErrorMessage(respBody), respBody) {
-			s.parkCursorUpstreamQuotaExhausted(ctx, account, respBody, resp.StatusCode, mappedModel)
 			return nil, &UpstreamFailoverError{
 				StatusCode:        http.StatusForbidden,
 				ResponseBody:      respBody,

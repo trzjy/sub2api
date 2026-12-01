@@ -1268,90 +1268,29 @@ const (
 	cursorUpstreamQuotaInsufficientCooldown = 5 * time.Minute
 )
 
-// cursorQuotaTextNodes 把上游文案拆成互不拼接的「文案节点」：
-// 结构化 JSON 的每个叶子字符串各自成节点，非 JSON 原文整体成一个节点。
-// 新措辞只在单一节点内判定，避免「预扣费额度失败」与「剩余额度」来自不同
-// JSON 字段时被拼成额度耗尽，误伤普通权限 403。
-func cursorQuotaTextNodes(upstreamMsg string, body []byte) []string {
-	nodes := []string{strings.ToLower(upstreamMsg)}
-	var collect func(gjson.Result)
-	collect = func(value gjson.Result) {
-		switch {
-		case value.IsObject(), value.IsArray():
-			value.ForEach(func(_ gjson.Result, child gjson.Result) bool {
-				collect(child)
-				return true
-			})
-		case value.Type == gjson.String:
-			nodes = append(nodes, strings.ToLower(value.String()))
-		}
-	}
-	if gjson.ValidBytes(body) {
-		collect(gjson.ParseBytes(body))
-	} else {
-		nodes = append(nodes, strings.ToLower(string(body)))
-	}
-	return nodes
-}
-
-// isCursorUpstreamQuotaInsufficient403 只认 cursor 平台 + 上游明确的「额度耗尽」措辞。
+// isCursorUpstreamQuotaInsufficient403 只认 cursor 平台 + 上游明确的「额度不足」措辞。
 // 实测原文（2026-11-14，kn-cy/New API）："用户额度不足, 剩余额度: ＄0.000000"。
-// 生产实证（kn-cy）："预扣费额度失败, 用户剩余额度: ＄0.060364,
-// 需要预扣费额度: ＄0.089806 (request id: ...)"。
-// 其它 403（账号封禁、权限不足、CF 拦截、仅含"额度调整"字样）一律不命中，
-// 保持既有处置。
+// 其它 403（账号封禁、权限不足、CF 拦截）一律不命中，保持既有处置。
 func isCursorUpstreamQuotaInsufficient403(account *Account, upstreamMsg string, body []byte) bool {
 	if account == nil || account.Platform != PlatformCursor {
 		return false
 	}
-	hay := strings.ToLower(upstreamMsg + " " + string(body))
-	// 旧措辞：显式的「额度不足」，保持原有跨字段匹配行为。
-	if strings.Contains(hay, "额度不足") {
-		return true
-	}
-	// 新措辞（kn-cy 预扣费失败）：两个短语必须落在同一个文案节点
-	// （如同一个 error.message / 同一段原文）内；不跨 JSON 字段拼接，
-	// 避免把「权限不足 + 剩余额度」这类普通 403 误判为额度耗尽。
-	for _, node := range cursorQuotaTextNodes(upstreamMsg, body) {
-		prepayFailed := strings.Contains(node, "预扣费额度失败")
-		remainingOrRequired := strings.Contains(node, "剩余额度") ||
-			strings.Contains(node, "需要预扣费额度")
-		if prepayFailed && remainingOrRequired {
-			return true
-		}
-	}
-	return false
+	hay := upstreamMsg + " " + string(body)
+	return strings.Contains(hay, "额度不足")
 }
 
 // handleCursorUpstreamQuotaInsufficient 把「上游余额不足」写成 5 分钟临时停调，
-// 不 SetError、不清 schedulable：5 分钟只是首轮探测窗口，到期由 FIX-1 的仓储
-// 谓词兜住，真正恢复由探针判定。reason 写成可解析的 TempUnschedState JSON
-// （带 CursorUpstreamQuotaExhaustedMarker），使共享 403 分支同样进入探针可恢复范围。
+// 不 SetError、不清 schedulable：额度刷新后由下一轮调度自然恢复。
 func (s *RateLimitService) handleCursorUpstreamQuotaInsufficient(
 	ctx context.Context, account *Account, upstreamMsg string,
 ) {
-	now := time.Now().UTC()
-	until := now.Add(cursorUpstreamQuotaInsufficientCooldown)
-	state := TempUnschedState{
-		UntilUnix:       until.Unix(),
-		TriggeredAtUnix: now.Unix(),
-		StatusCode:      http.StatusForbidden,
-		MatchedKeyword:  CursorUpstreamQuotaExhaustedMarker,
-		ErrorMessage:    strings.TrimSpace(sanitizeUpstreamErrorMessage(upstreamMsg)),
-	}
-	payload, err := json.Marshal(state)
-	if err != nil {
-		slog.Warn("cursor_quota_insufficient_state_marshal_failed",
-			"account_id", account.ID, "error", err)
-		return
-	}
-	reason := string(payload)
+	until := time.Now().UTC().Add(cursorUpstreamQuotaInsufficientCooldown)
 	account.TempUnschedulableUntil = &until
-	account.TempUnschedulableReason = reason
+	account.TempUnschedulableReason = cursorUpstreamQuotaInsufficientReason
 	if s.accountRepo == nil {
 		return
 	}
-	if err := s.accountRepo.SetTempUnschedulable(ctx, account.ID, until, reason); err != nil {
+	if err := s.accountRepo.SetTempUnschedulable(ctx, account.ID, until, cursorUpstreamQuotaInsufficientReason); err != nil {
 		slog.Warn("cursor_quota_insufficient_temp_unsched_failed",
 			"account_id", account.ID, "error", err)
 		return

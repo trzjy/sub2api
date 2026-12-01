@@ -3357,7 +3357,7 @@ func (r *accountRepository) ClearTempUnschedulableIfOwned(ctx context.Context, a
 // probe_attempts 计数）；否则 WHERE 失配、零写入、返回 false —— 表示停调已被他因接管（必写更晚
 // until），本次回写属于「已不属于本代的旧停调」，调用方据此终止该账号本轮补探、保留接管者写入的
 // reason。单语句原子，杜绝读-改-写两步的并发覆盖。reason 改写不改调度状态，不写 scheduler_outbox。
-// Devin/Cursor 额度耗尽停调按 marker 持续待恢复，until 过期仍回写（temp_unschedulable_until = $2 代际令牌仍保证不误写他人新停调）。
+// Devin 额度耗尽停调按 marker 持续待恢复，until 过期不回写（temp_unschedulable_until = $2 代际令牌仍保证不误写他人新停调）。
 func (r *accountRepository) BumpTempUnschedulableReasonIfGeneration(ctx context.Context, accountID int64, expectedUntil time.Time, newReason string) (bool, error) {
 	result, err := r.sql.ExecContext(ctx, `
 		UPDATE accounts
@@ -3369,7 +3369,6 @@ func (r *accountRepository) BumpTempUnschedulableReasonIfGeneration(ctx context.
 			AND (
 				temp_unschedulable_until > NOW()
 				OR temp_unschedulable_reason LIKE '%devin_upstream_quota_exhausted%'
-				OR temp_unschedulable_reason LIKE '%`+cursorQuotaMarkerLiteral+`%'
 			)
 	`, accountID, expectedUntil, newReason)
 	if err != nil {
@@ -3420,19 +3419,11 @@ func (r *accountRepository) ListTempUnschedulableAccounts(ctx context.Context, n
 	return out, nil
 }
 
-// cursorQuotaMarkerLiteral 与 service 包内 Cursor 额度耗尽 marker 同值（跨包引用会形成
-// 循环依赖，故用字面量；单一定义，供仓储层两个谓词共用，禁止硬编码到多处）。
-const cursorQuotaMarkerLiteral = "cursor_upstream_quota_exhausted"
-
-// devinQuotaMarkerReasonPredicate 匹配 reason 中带 Devin 或 Cursor 额度耗尽 marker
-// 的账号，使其在 temp_unschedulable_until 到期后仍进入探针候选。字面量与 service 包内
-// devinUpstreamQuotaExhaustedMarker / cursorUpstreamQuotaExhaustedMarker 同值（跨包引用
-// 会形成循环依赖，故用字面量）。
+// devinQuotaMarkerReasonPredicate 匹配 reason 中带 Devin 额度耗尽 marker 的账号，
+// 使其在 temp_unschedulable_until 到期后仍进入探针候选。字面量与 service 包内的
+// devinUpstreamQuotaExhaustedMarker 同值（跨包引用会形成循环依赖，故用字面量）。
 func devinQuotaMarkerReasonPredicate() dbpredicate.Account {
-	return dbaccount.Or(
-		dbaccount.TempUnschedulableReasonContains("devin_upstream_quota_exhausted"),
-		dbaccount.TempUnschedulableReasonContains(cursorQuotaMarkerLiteral),
-	)
+	return dbaccount.TempUnschedulableReasonContains("devin_upstream_quota_exhausted")
 }
 
 // ============================================================================
