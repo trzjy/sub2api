@@ -1790,6 +1790,7 @@ export interface AccountUsageInfo {
           tokens?: number
           usd?: number
           priced?: boolean
+          local_cost_applicable?: boolean
         }> | null
       } | null
       weekly?: {
@@ -1804,6 +1805,7 @@ export interface AccountUsageInfo {
           tokens?: number
           usd?: number
           priced?: boolean
+          local_cost_applicable?: boolean
         }> | null
       } | null
     } | null

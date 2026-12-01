@@ -220,14 +220,15 @@ func TestDevinLocalCostUsesUpstreamModel(t *testing.T) {
 }
 
 // TestDevinLocalCostOnlyQuotaExemptModels 验证只折算官方显示 0 的免费模型：
-// 付费模型（官方进度条已呈现）不进明细、不计 USD，避免两笔账混在一起。
+// 所有模型的用量（token/次数）都必须留在明细里，付费模型只是不折算金额；
+// 绝不能因为"不算钱"就把收费模型的用量从详情里抹掉。
 func TestDevinLocalCostOnlyQuotaExemptModels(t *testing.T) {
 	stub := &devinUpstreamStatsStub{
 		stats: []usagestats.ModelStat{
-			{Model: "gemini-4-argon-high", InputTokens: 50_000_000},   // 付费，官方进度条已计
-			{Model: "swe-2-1-medium", InputTokens: 10_000_000},          // 免费，官方显示 0
-			{Model: "swe-2-1-high", InputTokens: 1_000_000},             // 免费，官方显示 0
-			{Model: "claude-opus-5-5-high-fast", InputTokens: 5_000_000}, // 付费，官方进度条已计
+			{Model: "gemini-4-argon-high", Requests: 109, InputTokens: 50_000_000, TotalTokens: 50_000_000},   // 付费，官方进度条已计
+			{Model: "swe-2-1-medium", Requests: 1377, InputTokens: 10_000_000, TotalTokens: 10_000_000},       // 免费，官方显示 0
+			{Model: "swe-2-1-high", Requests: 41, InputTokens: 1_000_000, TotalTokens: 1_000_000},             // 免费，官方显示 0
+			{Model: "claude-opus-5-5-high-fast", Requests: 8, InputTokens: 5_000_000, TotalTokens: 5_000_000}, // 付费，官方进度条已计
 		},
 	}
 	svc := &AccountUsageService{usageLogRepo: stub}
@@ -236,7 +237,26 @@ func TestDevinLocalCostOnlyQuotaExemptModels(t *testing.T) {
 	require.NotNil(t, lc)
 
 	require.Equal(t, []string{"swe-2-1-medium", "swe-2-1-high"}, lc.Daily.PricedModels)
-	require.Len(t, lc.Daily.Models, 2)
+	require.Len(t, lc.Daily.Models, 4, "收费模型的用量也要留在明细里，不能因为不折算就删掉")
+
+	byModel := make(map[string]DevinLocalCostModel, len(lc.Daily.Models))
+	for _, m := range lc.Daily.Models {
+		byModel[m.Model] = m
+	}
+	for paid, requests := range map[string]int64{
+		"gemini-4-argon-high":       109,
+		"claude-opus-5-5-high-fast": 8,
+	} {
+		m := byModel[paid]
+		require.Equal(t, requests, m.Requests, "收费模型的请求次数必须可见")
+		require.Positive(t, m.Tokens, "收费模型的 token 必须可见")
+		require.False(t, m.LocalCostApplicable, "收费模型不参与本站折算")
+		require.Zero(t, m.USD, "收费模型金额必须清零")
+	}
+	for _, free := range []string{"swe-2-1-medium", "swe-2-1-high"} {
+		require.True(t, byModel[free].LocalCostApplicable)
+	}
+
 	// 10M×0.5/M + 1M×0.5/M = 5.5；付费模型一分不算。
 	require.InDelta(t, 5.5, lc.Daily.USD, 1e-9)
 	require.Empty(t, lc.Daily.UnpricedModels)

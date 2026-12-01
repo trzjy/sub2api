@@ -569,7 +569,7 @@
             </span>
           </div>
 
-          <!-- 只折算官方显示 0 的免费模型；付费模型消耗由上面的官方进度条呈现 -->
+          <!-- 全部模型用量都在明细里；只有官方显示 0 的免费模型带本站折算金额 -->
           <button
             v-if="devinHasModelDetail"
             type="button"
@@ -577,18 +577,18 @@
             class="mt-0.5 inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[9px] font-medium text-blue-600 hover:bg-blue-50 dark:text-blue-400 dark:hover:bg-blue-900/30 transition-colors"
             @click="showDevinDetail = true"
           >
-            免费模型用量
+            用量详情
           </button>
 
         <BaseDialog
           :show="showDevinDetail"
-          title="免费模型用量 · 官方额度显示 0"
+          title="用量详情 · 按模型分流"
           width="wide"
           @close="showDevinDetail = false"
         >
           <div class="space-y-5">
             <p class="text-xs text-gray-500 dark:text-gray-400">
-              以下模型不消耗 Devin 官方额度（官方显示 0）。金额是按公开价折算的参考值，不占用上面的额度进度条。
+              表格列出全部模型的用量。只有官方显示 0 的模型有本站折算金额（公开价参考值）；其他模型的消耗已由上面的官方额度进度条呈现，这里不重复算钱。
             </p>
             <section v-for="w in devinDetailWindows" :key="w.label">
               <h4 class="mb-2 text-sm font-semibold text-gray-800 dark:text-gray-100">
@@ -616,7 +616,7 @@
                       </td>
                       <td class="px-3 py-2">{{ (m.requests ?? 0).toLocaleString() }}</td>
                       <td class="px-3 py-2">
-                        {{ m.priced ? `$${(m.usd ?? 0).toFixed(4)}` : '—' }}
+                        {{ m.localCostApplicable ? `$${(m.usd ?? 0).toFixed(4)}` : '—' }}
                       </td>
                     </tr>
                   </tbody>
@@ -1758,8 +1758,9 @@ const devinWeeklyExhausted = computed(
     (devinWeeklyBar.value?.fromMarker === true || devinSnapshotTrustworthy.value)
 )
 
-// 免费模型用量折算：后端 devin_usage.local_cost 只透传官方显示 0 的免费模型，
-// 按公开价 × 本网关 token 折算（付费模型消耗已由官方额度进度条呈现，不重复算账）。
+// 用量明细：后端 devin_usage.local_cost.models 包含所有模型的 token/次数；
+// 只有官方显示 0 的免费模型带 local_cost_applicable=true 和按公开价折算的金额。
+// 付费模型的用量照常展示，金额留给官方额度进度条，这里不重复算账。
 // 只在「用量详情」弹窗里展示；某个窗口无有效 usd 时该窗口不出明细，不伪装成 0。
 function devinCostDisplay(cost: {
   window_start?: string
@@ -1773,6 +1774,7 @@ function devinCostDisplay(cost: {
     tokens?: number
     usd?: number
     priced?: boolean
+    local_cost_applicable?: boolean
   }> | null
 } | null | undefined) {
   if (!cost || typeof cost.usd !== 'number' || !Number.isFinite(cost.usd)) return null
@@ -1780,7 +1782,7 @@ function devinCostDisplay(cost: {
   const hasUnpriced = unpriced.length > 0
   const windowStart = cost.window_start ?? ''
   const windowEnd = cost.window_end ?? ''
-  // per-model 明细：按 token 倒序。后端已只透传官方显示 0 的免费模型，这里直接渲染。
+  // per-model 明细：按 token 倒序。收费模型也在里面，只是没有本站折算金额。
   const models = [...(cost.models ?? [])]
     .filter((m) => Boolean(m.model))
     .sort((a, b) => (b.tokens ?? 0) - (a.tokens ?? 0))
@@ -1790,8 +1792,9 @@ function devinCostDisplay(cost: {
       tokens: m.tokens ?? 0,
       usd: m.usd ?? 0,
       priced: m.priced ?? false,
+      localCostApplicable: m.local_cost_applicable ?? false,
       label: `${m.model} ${formatTokenCompact(m.tokens ?? 0)} · ${m.requests ?? 0}次`,
-      title: `${m.model}: ${(m.tokens ?? 0).toLocaleString()} token / ${m.requests ?? 0} 次 / ${(m.usd ?? 0).toFixed(4)} USD`
+      title: `${m.model}: ${(m.tokens ?? 0).toLocaleString()} token / ${m.requests ?? 0} 次${m.local_cost_applicable ? ` / ${(m.usd ?? 0).toFixed(4)} USD` : ' / 官方额度已计，本站不折算'}`
     }))
   return {
     text: `公开价折算 ≈ $${cost.usd.toFixed(4)}`,
