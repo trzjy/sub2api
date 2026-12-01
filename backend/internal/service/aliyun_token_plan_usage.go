@@ -356,6 +356,7 @@ func (s *CNProviderQuotaService) aliyunFetchSubscriptionFee(
 //     （Accept / Content-MD5 / Content-Type / Date 各占一行），
 //     与老 RPC 的 ROA 风格不同，怎么试都对不上
 //   - 同一个接口换 ACS3（x-acs-date = ISO8601）⇒ HTTP 200 直接拿到账单数据
+//
 // ⇒ 全站只保留 ACS3 一套签名，不再有"两套签名各写一份"的认知分裂。
 func (s *CNProviderQuotaService) aliyunCallModelStudio(
 	ctx context.Context,
@@ -581,7 +582,9 @@ func (s *CNProviderQuotaService) aliyunProbeTokenPlan(ctx context.Context, accou
 // 口径：
 //   - 官方 quota-config 的档位表给出各档的**官方额度**（月额度 + 5 小时窗口额度）；
 //   - 官方档位表本身不含价格，所以用「官方账单金额 → 官方档位」的官方公布对应关系
-//     定位档位名，再回官方 quota-config 取该档的官方额度。
+//     定位档位名，再回官方 quota-config 取该档的官方额度；
+//   - 月初当月账单尚未出齐（金额不足最低档）时，回退用上个月完整套餐费定档
+//     （档位额度来自 quota-config，与月份无关）。
 //
 // 返回：档位名、月度 Credits、5 小时窗口 Credits（任一为 0 表示没取到）。
 func (s *CNProviderQuotaService) aliyunResolvePersonalTier(
@@ -595,7 +598,8 @@ func (s *CNProviderQuotaService) aliyunResolvePersonalTier(
 	if tierErr != nil || len(tierTable) == 0 {
 		return "", 0, 0
 	}
-	billMonth := time.Now().In(aliyunTokenPlanLoc()).Format("2006-01")
+	now := time.Now().In(aliyunTokenPlanLoc())
+	billMonth := now.Format("2006-01")
 	fee, _, err := s.aliyunFetchSubscriptionFee(ctx, account, signer, host, billMonth)
 	if err != nil {
 		slog.Warn("aliyun_billing_read_failed", "account_id", account.ID, "error", err)
@@ -603,7 +607,25 @@ func (s *CNProviderQuotaService) aliyunResolvePersonalTier(
 	}
 	name, found := aliyunTierNameByOfficialFee(fee)
 	if !found {
-		return "", 0, 0
+		// 月初当月账单尚未出齐（金额不足最低档 39 元），回退读上个月完整套餐费定档。
+		// 用「当月 1 号减一天」取上个月，避开 AddDate(0,-1,0) 在 31 号会落到当月的坑。
+		// 档位额度来自 quota-config，与月份无关，沿用同一张 tierTable。
+		prevMonth := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location()).AddDate(0, 0, -1)
+		prevBillMonth := prevMonth.Format("2006-01")
+		prevFee, _, prevErr := s.aliyunFetchSubscriptionFee(ctx, account, signer, host, prevBillMonth)
+		if prevErr != nil {
+			slog.Warn("aliyun_billing_read_failed", "account_id", account.ID,
+				"bill_month", prevBillMonth, "error", prevErr)
+			return "", 0, 0
+		}
+		fee = prevFee
+		billMonth = prevBillMonth
+		name, found = aliyunTierNameByOfficialFee(fee)
+		if !found {
+			return "", 0, 0
+		}
+		slog.Info("aliyun_tier_fell_back_to_previous_bill_month",
+			"account_id", account.ID, "bill_month", billMonth, "plan_name", name)
 	}
 	quota, ok := aliyunTierQuotaByName(tierTable, name)
 	if !ok || quota.MonthlyCredits <= 0 {

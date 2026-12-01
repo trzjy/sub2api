@@ -4,12 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -43,8 +47,8 @@ func TestAliyunACS3SignUsesISO8601Date(t *testing.T) {
 func TestAliyunACS3SignCanonicalQueryIsSortedAndEncoded(t *testing.T) {
 	// 规范化查询串：key 字母序、值 RFC3986 编码（空格 %20，'[' → %5B）。
 	q := url.Values{
-		"b":        {"2"},
-		"a":        {"1"},
+		"b":       {"2"},
+		"a":       {"1"},
 		"groupBy": {`[{"code":"ARTICLE_CODE"}]`},
 	}
 	canonical := aliyunACS3CanonicalQuery(q)
@@ -381,16 +385,16 @@ func TestAliyunErrorCodesAreStable(t *testing.T) {
 
 func TestAliyunSnapshotSerializesForFrontend(t *testing.T) {
 	snap := aliyunQuotaSnapshot{
-		PlanName:        "standard",
-		MonthlyCredit:   80000,
-		UsedCredit:      1234.5,
-		RemainingCredit: 78765.5,
-		UsedPercent:     1.54,
-		ResetAt:         "2026-12-19T00:00:00Z",
-		Exhausted:       false,
+		PlanName:         "standard",
+		MonthlyCredit:    80000,
+		UsedCredit:       1234.5,
+		RemainingCredit:  78765.5,
+		UsedPercent:      1.54,
+		ResetAt:          "2026-12-19T00:00:00Z",
+		Exhausted:        false,
 		PoolAccountCount: 3,
-		DataSource:      "official_quota_config",
-		FetchedAt:       "2026-11-26T12:00:00Z",
+		DataSource:       "official_quota_config",
+		FetchedAt:        "2026-11-26T12:00:00Z",
 	}
 	raw, err := json.Marshal(snap)
 	require.NoError(t, err)
@@ -505,4 +509,120 @@ func TestAliyunBillingResponseShapeIsOfficial(t *testing.T) {
 	name, found := aliyunTierNameByOfficialFee(fee)
 	require.True(t, found)
 	require.Equal(t, "standard", name)
+}
+
+// ---------------------------------------------------------------- 月初账单回退定档
+
+// aliyunBillingMonthStub 按 billMonth 返回官方账单金额，并记录实际请求的月份序列。
+// 嵌入 HTTPUpstream 只凑齐 DoWithTLS（探测链只走 Do）。
+type aliyunBillingMonthStub struct {
+	HTTPUpstream
+	feeByMonth   map[string]float64
+	calledMonths []string
+}
+
+func (u *aliyunBillingMonthStub) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	month := req.URL.Query().Get("billMonth")
+	u.calledMonths = append(u.calledMonths, month)
+	fee, ok := u.feeByMonth[month]
+	if !ok {
+		return &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+	}
+	body := fmt.Sprintf(`{"data":{"groups":[{"amount":"%.2f","articleCodes":["sfm_tokenplansolo_public_cn"]}]}}`, fee)
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+// aliyunCurrentAndPreviousBillMonth 返回当前账单月与上一个账单月
+// （用「当月 1 号减一天」取上月，与被测实现一致）。
+func aliyunCurrentAndPreviousBillMonth() (string, string) {
+	now := time.Now().In(aliyunTokenPlanLoc())
+	current := now.Format("2006-01")
+	previous := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location()).
+		AddDate(0, 0, -1).Format("2006-01")
+	return current, previous
+}
+
+// aliyunResolverTestFixture 构造只依赖 stub 上游的定档器与官方档位表。
+func aliyunResolverTestFixture(stub *aliyunBillingMonthStub) (*CNProviderQuotaService, *Account, *aliyunACS3Signer, aliyunOfficialTierQuotaTable) {
+	svc := &CNProviderQuotaService{httpUpstream: stub, cfg: &config.Config{}}
+	account := &Account{ID: 1012, Concurrency: 1, Credentials: map[string]any{}}
+	signer := &aliyunACS3Signer{AccessKeyID: "ak", AccessKeySecret: "sk"}
+	table := aliyunOfficialTierQuotaTable{
+		"standard": {PlanName: "standard", MonthlyCredits: 80000, FiveHourCredits: 3000},
+		"pro":      {PlanName: "pro", MonthlyCredits: 200000, FiveHourCredits: 12000},
+	}
+	return svc, account, signer, table
+}
+
+func TestAliyunResolvePersonalTier_FallsBackToPreviousMonthOnMonthStart(t *testing.T) {
+	// 月初当月账单金额只有 10 元（不足最低档 39），上月完整套餐费 139 元 ⇒ Standard。
+	// 额度仍取官方 quota-config，与月份无关。
+	current, previous := aliyunCurrentAndPreviousBillMonth()
+	stub := &aliyunBillingMonthStub{feeByMonth: map[string]float64{
+		current:  10,
+		previous: 139,
+	}}
+	svc, account, signer, table := aliyunResolverTestFixture(stub)
+
+	name, monthly, fiveHour := svc.aliyunResolvePersonalTier(
+		context.Background(), account, signer, "modelstudio.cn-beijing.aliyuncs.com", table, nil)
+
+	require.Equal(t, "standard", name)
+	require.Equal(t, float64(80000), monthly)
+	require.Equal(t, float64(3000), fiveHour)
+	require.Equal(t, []string{current, previous}, stub.calledMonths,
+		"当月匹配失败才回退读上月，顺序必须是当月→上月")
+}
+
+func TestAliyunResolvePersonalTier_CurrentMonthFeeSkipsPreviousMonth(t *testing.T) {
+	// 当月 139 元足以定 Standard；上月故意给 312 元（Pro）做反证：
+	// 一旦多读一次上月，结果会变成 Pro 且调用序列会多一项。
+	current, previous := aliyunCurrentAndPreviousBillMonth()
+	stub := &aliyunBillingMonthStub{feeByMonth: map[string]float64{
+		current:  139,
+		previous: 312,
+	}}
+	svc, account, signer, table := aliyunResolverTestFixture(stub)
+
+	name, monthly, _ := svc.aliyunResolvePersonalTier(
+		context.Background(), account, signer, "modelstudio.cn-beijing.aliyuncs.com", table, nil)
+
+	require.Equal(t, "standard", name)
+	require.Equal(t, float64(80000), monthly)
+	require.Equal(t, []string{current}, stub.calledMonths, "当月已匹配，不应多调一次上月接口")
+}
+
+func TestAliyunResolvePersonalTier_UnknownWhenBothMonthsBelowLowestTier(t *testing.T) {
+	// 当月和上月金额都匹配不到档位 ⇒ 维持 tier unknown（空档位名）。
+	current, previous := aliyunCurrentAndPreviousBillMonth()
+	stub := &aliyunBillingMonthStub{feeByMonth: map[string]float64{
+		current:  10,
+		previous: 20,
+	}}
+	svc, account, signer, table := aliyunResolverTestFixture(stub)
+
+	name, monthly, fiveHour := svc.aliyunResolvePersonalTier(
+		context.Background(), account, signer, "modelstudio.cn-beijing.aliyuncs.com", table, nil)
+
+	require.Empty(t, name)
+	require.Zero(t, monthly)
+	require.Zero(t, fiveHour)
+	require.Equal(t, []string{current, previous}, stub.calledMonths)
+}
+
+func TestAliyunResolvePersonalTier_PreviousMonthReadErrorKeepsTierUnknown(t *testing.T) {
+	// 上月账单金额为 0 ⇒ aliyunFetchSubscriptionFee 返回 error，不能被当成档位未知前的静默。
+	current, previous := aliyunCurrentAndPreviousBillMonth()
+	stub := &aliyunBillingMonthStub{feeByMonth: map[string]float64{
+		current:  10,
+		previous: 0,
+	}}
+	svc, account, signer, table := aliyunResolverTestFixture(stub)
+
+	name, monthly, _ := svc.aliyunResolvePersonalTier(
+		context.Background(), account, signer, "modelstudio.cn-beijing.aliyuncs.com", table, nil)
+
+	require.Empty(t, name)
+	require.Zero(t, monthly)
+	require.Equal(t, []string{current, previous}, stub.calledMonths)
 }
