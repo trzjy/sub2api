@@ -98,12 +98,16 @@ func TestUpstreamJitterIsUpstreamJitterError(t *testing.T) {
 		{"status 503", &UpstreamFailoverError{StatusCode: 503}, true},
 		{"status 599", &UpstreamFailoverError{StatusCode: 599}, true},
 		{"cursor upstream account failure", &UpstreamFailoverError{Reason: CursorUpstreamAccountFailureReason}, true},
+		{"guard 502 + cursor upstream account failure stays jitter", &UpstreamFailoverError{StatusCode: 502, Reason: CursorUpstreamAccountFailureReason, NextAccountAction: NextAccountRetry}, true},
+		{"guard 502 + unrelated reason stays jitter", &UpstreamFailoverError{StatusCode: 502, Reason: GatewayFailureReason("some_other_upstream_error"), NextAccountAction: NextAccountRetry}, true},
+		{"guard near-miss reason stays jitter", &UpstreamFailoverError{StatusCode: 502, Reason: GatewayFailureReason("cursor_unsupported_model_parameters_extra"), NextAccountAction: NextAccountRetry}, true},
 
 		{"status 429", &UpstreamFailoverError{StatusCode: 429}, false},
 		{"status 400", &UpstreamFailoverError{StatusCode: 400}, false},
 		{"cursor rate limited", &UpstreamFailoverError{StatusCode: 500, Reason: CursorRateLimitedReason}, false},
 		{"cursor quota exhausted", &UpstreamFailoverError{StatusCode: 500, Reason: CursorQuotaExhaustedReason}, false},
 		{"cursor key rejected", &UpstreamFailoverError{StatusCode: 500, Reason: cursorKeyRejectedReason}, false},
+		{"cursor unsupported model parameters", &UpstreamFailoverError{StatusCode: 502, Reason: GatewayFailureReason("cursor_unsupported_model_parameters"), NextAccountAction: NextAccountRetry}, false},
 		{"404 model not found", &UpstreamFailoverError{StatusCode: 500, Reason: upstreamModelNotFoundReason}, false},
 		{"tokenharbor free tier", &UpstreamFailoverError{StatusCode: 500, Reason: tokenHarborFreeTierReasonPrefix + "_exhausted"}, false},
 		{"exclude upstream host", &UpstreamFailoverError{StatusCode: 500, ExcludeUpstreamHost: "review.example.com"}, false},
@@ -143,6 +147,32 @@ func TestUpstreamJitterObserveNonJitterError(t *testing.T) {
 	require.Nil(t, excludeIDs)
 	require.Empty(t, stub.setCalls, "非抖动错误不得写停调")
 	require.Zero(t, stub.siblingCalls)
+}
+
+func TestUpstreamJitterObserveParameterUnsupportedNotJitter(t *testing.T) {
+	stub := &upstreamJitterRepoStub{
+		accounts: map[int64]*Account{
+			1: jitterCursorAccount(1, 100),
+			2: jitterCursorAccount(2, 100),
+			3: jitterCursorAccount(3, 100),
+		},
+		siblingsByQK: map[int64][]int64{100: {1, 2, 3}},
+	}
+	g := newUpstreamJitterGuard(stub, 7)
+	fe := &UpstreamFailoverError{
+		StatusCode:        502,
+		Reason:            GatewayFailureReason("cursor_unsupported_model_parameters"),
+		NextAccountAction: NextAccountRetry,
+	}
+
+	// 参数拒绝连续命中同一 (上游, scope) 三次也不得触发守门。
+	for i := int64(1); i <= 3; i++ {
+		admitted, excludeIDs := g.Observe(context.Background(), i, "model-a", fe)
+		require.False(t, admitted, "参数拒绝不得进入抖动守门")
+		require.Nil(t, excludeIDs, "不得排除兄弟账号")
+	}
+	require.Empty(t, stub.setCalls, "参数拒绝不得写 5 分钟模型级停调")
+	require.Zero(t, stub.siblingCalls, "参数拒绝不得触发兄弟账号查询")
 }
 
 func TestUpstreamJitterObserveCursorAdmission(t *testing.T) {

@@ -41,6 +41,11 @@ func IsUpstreamJitterError(fe *UpstreamFailoverError) bool {
 	if fe.Reason == CursorRateLimitedReason || fe.Reason == cursorKeyRejectedReason {
 		return false
 	}
+	// 参数拒绝是单账号瞬时抽风（同字节请求隔秒一拒一成），不是上游整体故障；
+	// 若进入抖动守门，会按 (上游, scope) 集体排除兄弟账号并写 5 分钟模型级停调。
+	if fe.Reason == GatewayFailureReason("cursor_unsupported_model_parameters") {
+		return false
+	}
 	if IsCursorQuotaExhaustedReason(fe.Reason) {
 		return false
 	}
