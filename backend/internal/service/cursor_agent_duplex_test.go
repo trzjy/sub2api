@@ -18,6 +18,8 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func cursorDuplexReadFrame(r io.Reader) ([]byte, error) {
@@ -348,4 +350,41 @@ func TestCursorSSEStreamEmitsTextBeforeTurnEnd(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, text, "FIRST")
 	require.False(t, s.done, "text must arrive before upstream sends TurnEnded")
+}
+
+// TestCursorFrameErrFieldsReachesFrameHandleFailedLog 证明 frame_handle_failed
+// 日志点已接入 cursorFrameErrFields：真实 MCP 参数重复键错误会带 protocol_error_detail，
+// 且不含参数明文（脱敏）。
+func TestCursorFrameErrFieldsReachesFrameHandleFailedLog(t *testing.T) {
+	const secret = "echo private-value"
+	mcpArgs := cursorSDKTransportBuildMcpArgsRaw("call-frame-fail", "Bash",
+		cursorSDKTransportArgEntry{key: "command", value: cursorSDKTransportStringValue(secret)},
+		cursorSDKTransportArgEntry{key: "command", value: cursorSDKTransportStringValue("echo second")})
+	payload := cursorSDKTransportExecFrame(mcpArgs)
+
+	core, logs := observer.New(zap.DebugLevel)
+	d := &cursorAgentDuplex{
+		lg:               zap.New(core),
+		declaredToolDefs: cursorSDKTransportDeclaredDefs(t, "Bash"),
+	}
+	b := &cursorAgentResponseBody{
+		source: io.NopCloser(bytes.NewReader(cursorEncodeEnvelope(payload))),
+		duplex: d,
+		start:  time.Now(),
+	}
+	_, err := b.Read(make([]byte, 1024))
+	require.Error(t, err, "重复 MCP 参数必须失败关闭")
+
+	var found bool
+	for _, e := range logs.All() {
+		m := e.ContextMap()
+		if m["phase"] != "frame_handle_failed" {
+			continue
+		}
+		found = true
+		require.Equal(t, "protocol_frame:frame_mcp_args", m["error_class"])
+		require.Equal(t, `duplicate mcp arg "command"`, m["protocol_error_detail"])
+		require.NotContains(t, fmt.Sprint(m), secret)
+	}
+	require.True(t, found, "frame_handle_failed 必须落盘")
 }

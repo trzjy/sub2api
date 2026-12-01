@@ -415,11 +415,14 @@ func (b *cursorAgentResponseBody) Read(p []byte) (int, error) {
 		b.done, err = b.duplex.respond(frame.Data)
 		if err != nil {
 			// 帧已解码但处理失败（exec 分支不认 / KV 缺失 / 子消息解不开 / 内部状态）。
-			// 只落安全枚举 + 该帧的顶层字段号：字段号是协议结构，不含任何业务内容，
-			// 而它正是区分"真未知执行类型"与"已实现分支的内部错误"的唯一依据。
-			b.duplex.logPhase(zapcore.WarnLevel, "frame_handle_failed", cursorStreamErrClass(err),
+			// 落安全枚举、该帧的顶层字段号，以及脱敏后的解析原因（protocol_error_detail）：
+			// 字段号是协议结构，不含业务内容；解析原因经 logredact 脱敏并截断，不含参数正文。
+			logFields := []zap.Field{
 				zap.String("error_class", cursorStreamErrClass(err)),
-				zap.Ints("fields", frameTopFieldNumbers(payload)))
+				zap.Ints("fields", frameTopFieldNumbers(payload)),
+			}
+			logFields = append(logFields, cursorFrameErrFields(err)...)
+			b.duplex.logPhase(zapcore.WarnLevel, "frame_handle_failed", cursorStreamErrClass(err), logFields...)
 			return 0, err
 		}
 		if isFirst {
