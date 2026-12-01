@@ -117,6 +117,23 @@ describe('UsageProgressBar', () => {
     expect(wrapper.text()).not.toContain('usage.resetPending')
   })
 
+  it('resetOnly=true 时只显示标签与恢复倒计时，不画进度条与百分比', () => {
+    const wrapper = mount(UsageProgressBar, {
+      props: {
+        label: '每周',
+        utilization: 42,
+        resetsAt: '2026-03-17T02:30:00Z',
+        color: 'emerald',
+        resetOnly: true
+      }
+    })
+
+    expect(wrapper.text()).toContain('每周')
+    expect(wrapper.text()).toContain('2h 30m')
+    expect(wrapper.text()).not.toContain('42%')
+    expect(wrapper.find('.h-1\\.5').exists()).toBe(false)
+  })
+
   it('剩余容量模式在 100% 时显示满格绿色', () => {
     const wrapper = mount(UsageProgressBar, {
       props: {

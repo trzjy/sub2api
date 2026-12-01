@@ -553,6 +553,16 @@
             :resets-at="devinWeeklyBar.resetsAt"
             color="emerald"
           />
+          <UsageProgressBar
+            v-else-if="devinWeeklyResetOnly"
+            :label="t('admin.accounts.usageWindow.windows.weekly')"
+            :title="t('admin.accounts.usageWindow.windows.weekly')"
+            :utilization="0"
+            :resets-at="devinWeeklyResetOnly.resetsAt"
+            :stale="devinDataStale || Boolean(devinQueryError)"
+            color="emerald"
+            :reset-only="true"
+          />
           <div v-else data-test="devin-weekly-unavailable" class="text-[10px] text-gray-400">
             {{ t('admin.accounts.usageWindow.windowDataUnavailable') }} · {{ t('admin.accounts.usageWindow.windows.weekly') }}
           </div>
@@ -1643,6 +1653,13 @@ const devinWeeklyBar = computed(() => {
   return devinWeeklyMarkerExhausted.value
     ? devinMarkerBar(devinUsage.value?.weekly_reset_at)
     : null
+})
+// 周剩余百分比上游不提供，但重置时间（field 18）会给：解耦进度条与倒计时，
+// 没有百分比可画时不画进度条，只显示恢复倒计时。
+const devinWeeklyResetOnly = computed(() => {
+  if (devinWeeklyBar.value) return null
+  const resetsAt = devinUsage.value?.weekly_reset_at
+  return resetsAt ? { resetsAt } : null
 })
 // 查询失败与「确实耗尽」分开：错误单独一行展示，窗口条置灰。
 // 本站费用折算失败（local_cost）只影响费用行，不否定已成功获取的额度快照。

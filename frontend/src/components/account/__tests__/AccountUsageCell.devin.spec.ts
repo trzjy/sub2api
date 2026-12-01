@@ -67,8 +67,8 @@ const todayStats: WindowStats = {
 
 // Stub 暴露共享进度条的全部语义：标签/已用/剩余/耗尽/过期/重置/统计。
 const usageBarStub = {
-  props: ['label', 'utilization', 'resetsAt', 'color', 'remainingPercent', 'exhausted', 'stale', 'title', 'windowStats'],
-  template: `<div class="usage-bar" :data-label="label" :data-utilization="utilization" :data-remaining="remainingPercent" :data-exhausted="String(exhausted)" :data-stale="String(stale)" :data-reset="resetsAt" :data-stats="windowStats ? windowStats.requests : ''" :title="title">{{ label }}|{{ utilization }}|{{ remainingPercent }}|{{ exhausted }}</div>`
+  props: ['label', 'utilization', 'resetsAt', 'color', 'remainingPercent', 'exhausted', 'stale', 'title', 'windowStats', 'resetOnly'],
+  template: `<div class="usage-bar" :data-label="label" :data-utilization="utilization" :data-remaining="remainingPercent" :data-exhausted="String(exhausted)" :data-stale="String(stale)" :data-reset="resetsAt" :data-reset-only="String(Boolean(resetOnly))" :data-stats="windowStats ? windowStats.requests : ''" :title="title">{{ label }}|{{ utilization }}|{{ remainingPercent }}|{{ exhausted }}</div>`
 }
 const devinStubs = { UsageProgressBar: usageBarStub, AccountQuotaInfo: true }
 
@@ -267,6 +267,37 @@ describe('AccountUsageCell Devin 订阅式用量展示', () => {
       'admin.accounts.usageWindow.windowDataUnavailable'
     )
     expect(wrapper.text()).not.toContain('窗口未知')
+  })
+
+  it('周百分比缺失但有重置时间时只画恢复倒计时，不显示「窗口数据未获取」', async () => {
+    const { wrapper } = mountDevin({
+      batchedUsage: {
+        devin_usage: {
+          daily_remaining_percent: 100,
+          weekly_reset_at: '2026-12-06T00:00:00Z'
+        }
+      }
+    })
+    await flushPromises()
+
+    const weekly = bar(wrapper, weeklyLabel)
+    expect(weekly.exists()).toBe(true)
+    expect(weekly.attributes('data-reset')).toBe('2026-12-06T00:00:00Z')
+    expect(weekly.attributes('data-reset-only')).toBe('true')
+    expect(wrapper.find('[data-test="devin-weekly-unavailable"]').exists()).toBe(false)
+    expect(bar(wrapper, dailyLabel).exists()).toBe(true)
+  })
+
+  it('周百分比与重置时间都缺失时仍显示「窗口数据未获取」', async () => {
+    const { wrapper } = mountDevin({
+      batchedUsage: { devin_usage: { daily_remaining_percent: 100 } }
+    })
+    await flushPromises()
+
+    expect(bar(wrapper, weeklyLabel).exists()).toBe(false)
+    expect(wrapper.get('[data-test="devin-weekly-unavailable"]').text()).toContain(
+      'admin.accounts.usageWindow.windowDataUnavailable'
+    )
   })
 
   it('过期数据时文字与进度条状态一致：都标为 stale', async () => {

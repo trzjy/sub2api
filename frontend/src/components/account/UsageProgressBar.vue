@@ -40,6 +40,7 @@
         {{ label }}
       </span>
 
+      <template v-if="!resetOnly">
       <!-- Progress bar container -->
       <div class="h-1.5 w-8 shrink-0 overflow-hidden rounded-full bg-gray-200 dark:bg-gray-700">
         <div
@@ -79,6 +80,7 @@
       >
         {{ staleNote }}
       </span>
+      </template>
 
       <!-- Reset time -->
       <span v-if="shouldShowResetTime" class="shrink-0 text-[10px] text-gray-400">
@@ -113,6 +115,8 @@ const props = withDefaults(
     resetsAt?: string | null
     /** 恢复倒计时前缀文案（如 “限流至”）；缺省不显示前缀，既有消费方不受影响。 */
     resetsAtPrefix?: string
+    /** 只显示标签+恢复倒计时，不画进度条与百分比（上游不给剩余百分比但给了重置时间时用）。 */
+    resetOnly?: boolean
     color: 'indigo' | 'emerald' | 'purple' | 'amber'
     windowStats?: WindowStats | null
     estimatedTotalCost?: number | null
