@@ -1270,13 +1270,23 @@ const (
 
 // isCursorUpstreamQuotaInsufficient403 只认 cursor 平台 + 上游明确的「额度不足」措辞。
 // 实测原文（2026-11-14，kn-cy/New API）："用户额度不足, 剩余额度: ＄0.000000"。
+// 2026-12-01 新增 kn-cy 预扣费失败原文："预扣费额度失败, 用户剩余额度: ＄0.060364,
+// 需要预扣费额度: ＄0.089806"。此类消息同上走既有 CursorQuotaExhaustedReason →
+// tempUnscheduleCursorQuotaExhausted → probe_due_at 额度探测恢复，不另起一套停调。
 // 其它 403（账号封禁、权限不足、CF 拦截）一律不命中，保持既有处置。
 func isCursorUpstreamQuotaInsufficient403(account *Account, upstreamMsg string, body []byte) bool {
 	if account == nil || account.Platform != PlatformCursor {
 		return false
 	}
-	hay := upstreamMsg + " " + string(body)
-	return strings.Contains(hay, "额度不足")
+	hay := strings.ToLower(upstreamMsg + " " + string(body))
+	if strings.Contains(hay, "额度不足") {
+		return true
+	}
+	// 新措辞（kn-cy 预扣费失败）：两个短语必须同处一条文案，避免跨 JSON 字段误拼。
+	// 中文片段匹配对全角/半角货币符号与英文大小写不敏感。
+	prepayFailed := strings.Contains(hay, "预扣费额度失败")
+	remaining := strings.Contains(hay, "剩余额度") || strings.Contains(hay, "需要预扣费额度")
+	return prepayFailed && remaining
 }
 
 // handleCursorUpstreamQuotaInsufficient 把「上游余额不足」写成 5 分钟临时停调，
