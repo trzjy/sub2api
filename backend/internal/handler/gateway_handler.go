@@ -372,6 +372,12 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 
 	if platform == service.PlatformGemini {
 		fs := NewFailoverStateCapped(h.maxAccountSwitchesGemini, hasBoundSession).BindRequest(c)
+		// 2026-12-01 用户裁定：裸 503（上游直返、无正文话术）也必须走"账号 × 模型"级
+		// 抖动停调并接可探测恢复，别让坏模型/坏号被反复选中。此前 Gemini 专属循环
+		// 漏接 Jitter，导致裸 503 不写模型级停调（生产 1016/gemini-3.8-flash 实证）。
+		// 与非 gemini 分支（下方 755 行）接线保持一致；Observe 内部按 5xx 判定并
+		// 带 probe_input，周期探测探通后删 scope 回池，不整体停账号。
+		fs.Jitter = upstreamJitterGuardFor(h.gatewayService, apiKey)
 		slotFullCount := 0
 		ownershipRejectedCount := 0
 
@@ -598,7 +604,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						h.handleFailoverExhausted(c, failoverErr, service.PlatformGemini, true)
 						return
 					}
-					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
+					// 传 reqModel 作为 modelScope：裸 503 的模型级抖动停调需要它解析
+					// "账号 × 模型" scope 与 probe_input（与非 gemini 分支 1324 行一致）。
+					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr, reqModel)
 					switch action {
 					case FailoverContinue:
 						continue
