@@ -394,6 +394,48 @@ func batchUsageErrorMessage(err error) string {
 	return err.Error()
 }
 
+// GetDevinQuotaHistory 回看某账号的 Devin 官方额度历史快照（倒序，limit<=0 取 200 条）。
+// 账号仓库未实现读取窄接口时返回空列表（非错误）：老镜像/测试桩不因缺表而报错。
+func (s *AccountUsageService) GetDevinQuotaHistory(ctx context.Context, accountID int64, limit int) ([]DevinQuotaSample, error) {
+	if s == nil || s.accountRepo == nil {
+		return nil, nil
+	}
+	reader, ok := s.accountRepo.(devinQuotaSampleReader)
+	if !ok {
+		return nil, nil
+	}
+	return reader.ListDevinQuotaSamples(ctx, accountID, limit)
+}
+
+// recordDevinQuotaSample 把一次成功的 Devin 官方额度观测追加到历史表。
+// 落库是纯记账：失败只记日志，绝不改变 getUsageForAccount 的成功返回
+// （展示链路不因记账失败而降级）。无 writer 实现（如测试桩）时静默跳过。
+func (s *AccountUsageService) recordDevinQuotaSample(ctx context.Context, accountID int64, status *DevinAccountStatus) {
+	if s == nil || status == nil || s.accountRepo == nil {
+		return
+	}
+	writer, ok := s.accountRepo.(devinQuotaSampleWriter)
+	if !ok {
+		return
+	}
+	rec := &DevinQuotaSampleRecord{
+		AccountID:              accountID,
+		SampledAt:              status.FetchedAt,
+		Plan:                   status.Plan,
+		BalanceUSD:             status.BalanceUSD,
+		DailyRemainingPercent:  status.DailyRemainingPercent,
+		WeeklyRemainingPercent: status.WeeklyRemainingPercent,
+		DailyResetAt:           status.DailyResetAt,
+		WeeklyResetAt:          status.WeeklyResetAt,
+	}
+	if rec.SampledAt.IsZero() {
+		rec.SampledAt = time.Now().UTC()
+	}
+	if err := writer.InsertDevinQuotaSample(ctx, rec); err != nil {
+		slog.Warn("devin_quota_sample_insert_failed", "account_id", accountID, "error", err)
+	}
+}
+
 // devinErrorOnlyUsageMessage 判断批量结果里的 Devin 降级对象是否应归入 errors。
 // 只有「上游状态查询失败且没有 DevinUsage」才属于此类；本站费用折算失败带着
 // 有效的 DevinUsage，必须留在 usage 中，不能让 Daily/Weekly 额度窗口失效。
@@ -428,6 +470,9 @@ func (s *AccountUsageService) getUsageForAccount(ctx context.Context, account *A
 			// 不得覆盖前端已有的成功快照。
 			return &UsageInfo{Source: "active", Error: err.Error(), ErrorKind: usageErrorKindUpstream}, nil
 		}
+		// 查询成功即落一条历史快照（失败只记日志，不影响额度展示）。
+		// 这是 Devin 额度的历史落点，与此后 Extra 里的「最新值」互补。
+		s.recordDevinQuotaSample(ctx, account.ID, st)
 		// 按 Devin 官方单价 × 本网关 token 折算本站费用。折算失败只影响费用行，
 		// 已成功获取的 Daily/Weekly 额度快照仍然有效。
 		lc, lcErr := s.computeDevinLocalCost(ctx, account, st)

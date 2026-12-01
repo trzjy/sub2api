@@ -3160,6 +3160,30 @@ func (h *AccountHandler) GetUsage(c *gin.Context) {
 	response.Success(c, usage)
 }
 
+// GetDevinQuotaHistory 回看某 Devin 账号的官方额度历史快照。
+// GET /api/v1/admin/accounts/:id/devin-quota-history?limit=200
+func (h *AccountHandler) GetDevinQuotaHistory(c *gin.Context) {
+	accountID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		response.BadRequest(c, "Invalid account ID")
+		return
+	}
+	limit := 0
+	if raw := c.Query("limit"); raw != "" {
+		limit, err = strconv.Atoi(raw)
+		if err != nil || limit < 0 {
+			response.BadRequest(c, "Invalid limit")
+			return
+		}
+	}
+	samples, err := h.accountUsageService.GetDevinQuotaHistory(c.Request.Context(), accountID, limit)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, samples)
+}
+
 // ClearRateLimit handles clearing account rate limit status
 // POST /api/v1/admin/accounts/:id/clear-rate-limit
 func (h *AccountHandler) ClearRateLimit(c *gin.Context) {

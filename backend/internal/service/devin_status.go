@@ -29,6 +29,44 @@ type DevinAccountStatus struct {
 	LocalCost              *DevinLocalCostWindows `json:"local_cost,omitempty"`
 }
 
+// DevinQuotaSampleRecord 是一次成功 GetUserStatus 观测的落库载荷。
+// 指针字段为 nil 表示上游未回传该值，落库写 NULL（不写 0 冒充观测）。
+type DevinQuotaSampleRecord struct {
+	AccountID              int64
+	SampledAt              time.Time
+	Plan                   string
+	BalanceUSD             *float64
+	DailyRemainingPercent  *int
+	WeeklyRemainingPercent *int
+	DailyResetAt           *time.Time
+	WeeklyResetAt          *time.Time
+}
+
+// DevinQuotaSample 是一条 Devin 额度观测快照（管理端回看历史用）。
+type DevinQuotaSample struct {
+	ID                     int64      `json:"id"`
+	AccountID              int64      `json:"account_id"`
+	SampledAt              time.Time  `json:"sampled_at"`
+	Plan                   string     `json:"plan,omitempty"`
+	BalanceUSD             *float64   `json:"balance_usd,omitempty"`
+	DailyRemainingPercent  *int       `json:"daily_remaining_percent,omitempty"`
+	WeeklyRemainingPercent *int       `json:"weekly_remaining_percent,omitempty"`
+	DailyResetAt           *time.Time `json:"daily_reset_at,omitempty"`
+	WeeklyResetAt          *time.Time `json:"weekly_reset_at,omitempty"`
+}
+
+// devinQuotaSampleWriter 是额度快照落库的窄接口。
+// accountRepository 实现它；AccountUsageService 用类型断言取用，
+// 不进 AccountRepository 大接口，故所有既有测试桩零改动。
+type devinQuotaSampleWriter interface {
+	InsertDevinQuotaSample(ctx context.Context, rec *DevinQuotaSampleRecord) error
+}
+
+// devinQuotaSampleReader 是额度快照历史读取的窄接口，与 writer 对称。
+type devinQuotaSampleReader interface {
+	ListDevinQuotaSamples(ctx context.Context, accountID int64, limit int) ([]DevinQuotaSample, error)
+}
+
 // DevinStatusClient 封装 GetUserStatus 查询。
 type DevinStatusClient struct {
 	BaseURL    string
