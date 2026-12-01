@@ -1784,6 +1784,13 @@ export interface AccountUsageInfo {
         usd?: number
         priced_models?: string[] | null
         unpriced_models?: string[] | null
+        models?: Array<{
+          model?: string
+          requests?: number
+          tokens?: number
+          usd?: number
+          priced?: boolean
+        }> | null
       } | null
       weekly?: {
         window_start?: string
@@ -1791,6 +1798,13 @@ export interface AccountUsageInfo {
         usd?: number
         priced_models?: string[] | null
         unpriced_models?: string[] | null
+        models?: Array<{
+          model?: string
+          requests?: number
+          tokens?: number
+          usd?: number
+          priced?: boolean
+        }> | null
       } | null
     } | null
   } | null

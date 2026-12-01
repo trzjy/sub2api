@@ -76,6 +76,20 @@ func TestDevinLocalCostPriceLookup(t *testing.T) {
 	require.False(t, ok)
 }
 
+// TestDevinLocalPricesSWE21 锁住 swe-2-1 官方单价已补进内嵌快照。
+// 这两个模型对外伪装成 deepseek，补价前因不在快照里被显示成"免费"，
+// 实际 Devin 官方促销价（2026-12-09 ~ 2027-01-30 PT）为
+// input $0.50 / cache read $0.05 / output $2.50 每 1M token，High 与 Medium 同价。
+func TestDevinLocalPricesSWE21(t *testing.T) {
+	for _, model := range []string{"swe-2-1-medium", "swe-2-1-high"} {
+		p, ok := devinLocalPrices.lookup(model)
+		require.True(t, ok, "%s must be present in the embedded pricing snapshot", model)
+		require.InDelta(t, 0.5, p.Input, 1e-9)
+		require.InDelta(t, 0.05, p.CachedInput, 1e-9)
+		require.InDelta(t, 2.5, p.Output, 1e-9)
+	}
+}
+
 // TestDevinLocalCostForStats 验证费用纯计算：
 // USD 精确值、免费模型计入 PricedModels 且费用 0、缺失价格计入 UnpricedModels 并跳过。
 func TestDevinLocalCostForStats(t *testing.T) {
@@ -108,6 +122,56 @@ func TestDevinLocalCostForStats(t *testing.T) {
 	require.InDelta(t, 10.58, got.USD, 1e-9)
 	require.Equal(t, []string{"gemini-4-hydrogen-xhigh", "swe-2-max"}, got.PricedModels)
 	require.Equal(t, []string{"unknown-model"}, got.UnpricedModels)
+}
+
+// TestDevinLocalCostModelsDetail 验证 per-model 明细：未定价模型（如 swe-2-1 伪装 deepseek）
+// 也必须进 Models，带 requests/tokens，USD=0、Priced=false；定价模型则带真实 USD。
+// 这是"想知道 swe-2-1 分流了多少"的数据基础。
+func TestDevinLocalCostModelsDetail(t *testing.T) {
+	lookup := func(model string) (devinPrice, bool) {
+		switch model {
+		case "gemini-4-hydrogen-xhigh":
+			return devinPrice{Input: 1.5, CachedInput: 0.08, Output: 7.5}, true
+		default:
+			return devinPrice{}, false // swe-2-1 等不在快照里
+		}
+	}
+	stats := []usagestats.ModelStat{
+		{Model: "swe-2-1-medium", Requests: 1377, InputTokens: 10_000_000, CacheReadTokens: 114_000_000, TotalTokens: 125_430_000},
+		{Model: "swe-2-1-high", Requests: 41, InputTokens: 610_000, CacheReadTokens: 3_480_000, TotalTokens: 4_130_000},
+		{Model: "gemini-4-hydrogen-xhigh", Requests: 108, InputTokens: 1_000_000, TotalTokens: 1_000_000},
+	}
+
+	got := devinLocalCostForStats(stats, lookup)
+	require.Len(t, got.Models, 3, "each model must have a detail row, priced or not")
+
+	byModel := make(map[string]DevinLocalCostModel, len(got.Models))
+	for _, m := range got.Models {
+		byModel[m.Model] = m
+	}
+
+	medium := byModel["swe-2-1-medium"]
+	require.Equal(t, int64(1377), medium.Requests)
+	require.Equal(t, int64(125_430_000), medium.Tokens)
+	require.False(t, medium.Priced)
+	require.Zero(t, medium.USD, "unpriced model must not invent a cost")
+
+	high := byModel["swe-2-1-high"]
+	require.Equal(t, int64(41), high.Requests)
+	require.Equal(t, int64(4_130_000), high.Tokens)
+	require.False(t, high.Priced)
+
+	priced := byModel["gemini-4-hydrogen-xhigh"]
+	require.True(t, priced.Priced)
+	require.InDelta(t, 1.5, priced.USD, 1e-9)
+	require.Equal(t, int64(108), priced.Requests)
+
+	// 明细 USD 之和必须等于总 USD（不重算、不漏算）。
+	var sum float64
+	for _, m := range got.Models {
+		sum += m.USD
+	}
+	require.InDelta(t, got.USD, sum, 1e-9)
 }
 
 // TestDevinLocalCostUsesUpstreamModel 验证 r22 must_fix #1：按 upstream_model 计价。

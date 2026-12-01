@@ -591,6 +591,43 @@ describe('AccountUsageCell Devin 订阅式用量展示', () => {
     expect(wrapper.get('[data-test="devin-weekly-cost"]').attributes('title')).toContain('2026-11-22T00:00:00Z')
   })
 
+  it('per-model 明细展示免费模型的分流 token/次数（swe-2-1 伪装 deepseek）', async () => {
+    const { wrapper } = mountDevin({
+      batchedUsage: {
+        devin_usage: {
+          local_cost: {
+            daily: {
+              window_start: '2026-11-30T00:00:00Z',
+              window_end: '2026-12-01T00:00:00Z',
+              usd: 1.5,
+              priced_models: ['gemini-4-hydrogen-xhigh'],
+              unpriced_models: ['swe-2-1-medium', 'swe-2-1-high'],
+              models: [
+                { model: 'swe-2-1-medium', requests: 1377, tokens: 125_430_000, usd: 0, priced: false },
+                { model: 'swe-2-1-high', requests: 41, tokens: 4_130_000, usd: 0, priced: false },
+                { model: 'gemini-4-hydrogen-xhigh', requests: 108, tokens: 1_250_000, usd: 1.5, priced: true }
+              ]
+            },
+            weekly: null
+          }
+        }
+      }
+    })
+    await flushPromises()
+
+    const rows = wrapper.findAll('[data-test="devin-daily-models"] > div')
+    expect(rows).toHaveLength(3)
+    // 按 token 倒序：medium > high > gemini
+    expect(rows[0].text()).toContain('swe-2-1-medium')
+    expect(rows[0].text()).toContain('125.43M')
+    expect(rows[0].text()).toContain('1377次')
+    expect(rows[0].text()).toContain('免费')
+    expect(rows[1].text()).toContain('swe-2-1-high')
+    expect(rows[1].text()).toContain('4.13M')
+    expect(rows[2].text()).not.toContain('免费')
+    expect(rows[0].attributes('title')).toContain('未计入折算')
+  })
+
   it('某窗口折算缺失时不渲染该行，不伪造 0', async () => {
     const { wrapper } = mountDevin({
       batchedUsage: {

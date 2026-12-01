@@ -541,6 +541,20 @@
           >
             {{ t('admin.accounts.usageWindow.windows.daily') }} · {{ devinDailyCost.text }}{{ devinDailyCost.unpricedText }}
           </div>
+          <div
+            v-if="devinDailyCost?.models?.length"
+            data-test="devin-daily-models"
+            class="space-y-0.5"
+          >
+            <div
+              v-for="m in devinDailyCost.models"
+              :key="m.label"
+              class="truncate text-[9px] text-gray-400 dark:text-gray-500"
+              :title="m.title"
+            >
+              {{ m.label }}
+            </div>
+          </div>
 
           <UsageProgressBar
             v-if="devinWeeklyBar"
@@ -573,6 +587,20 @@
             :title="devinWeeklyCost.title"
           >
             {{ t('admin.accounts.usageWindow.windows.weekly') }} · {{ devinWeeklyCost.text }}{{ devinWeeklyCost.unpricedText }}
+          </div>
+          <div
+            v-if="devinWeeklyCost?.models?.length"
+            data-test="devin-weekly-models"
+            class="space-y-0.5"
+          >
+            <div
+              v-for="m in devinWeeklyCost.models"
+              :key="m.label"
+              class="truncate text-[9px] text-gray-400 dark:text-gray-500"
+              :title="m.title"
+            >
+              {{ m.label }}
+            </div>
           </div>
 
           <div
@@ -1728,18 +1756,43 @@ function devinCostDisplay(cost: {
   usd?: number
   priced_models?: string[] | null
   unpriced_models?: string[] | null
+  models?: Array<{
+    model?: string
+    requests?: number
+    tokens?: number
+    usd?: number
+    priced?: boolean
+  }> | null
 } | null | undefined) {
   if (!cost || typeof cost.usd !== 'number' || !Number.isFinite(cost.usd)) return null
   const unpriced = cost.unpriced_models ?? []
   const hasUnpriced = unpriced.length > 0
   const windowStart = cost.window_start ?? ''
   const windowEnd = cost.window_end ?? ''
+  // per-model 明细：按 token 倒序，每条显示 模型名/token/次数，未定价模型标"免费"。
+  // 这是"某模型（如伪装 deepseek 的 swe-2-1）分流了多少"的直接答案。
+  const models = [...(cost.models ?? [])]
+    .filter((m) => Boolean(m.model))
+    .sort((a, b) => (b.tokens ?? 0) - (a.tokens ?? 0))
+    .map((m) => ({
+      label: `${m.model} ${formatTokenCompact(m.tokens ?? 0)}${m.priced ? '' : '（免费）'} · ${m.requests ?? 0}次`,
+      title: `${m.model}: ${(m.tokens ?? 0).toLocaleString()} token / ${m.requests ?? 0} 次 / ${(m.usd ?? 0).toFixed(4)} USD${m.priced ? '' : '（无官方单价，未计入折算）'}`
+    }))
   return {
     text: `本站折算 ≈ $${cost.usd.toFixed(4)}`,
     unpricedText: hasUnpriced ? `（未定价: ${unpriced.join('、')}）` : '',
-    title: `官方单价 × 本网关记录 token（窗口：${windowStart} → ${windowEnd}）${hasUnpriced ? '；未定价模型不计入' : ''}`
+    title: `官方单价 × 本网关记录 token（窗口：${windowStart} → ${windowEnd}）${hasUnpriced ? '；未定价模型不计入' : ''}`,
+    models
   }
 }
+
+// token 紧凑显示：>=1e6 用 M，>=1e3 用 K，保留 2 位。
+function formatTokenCompact(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`
+  return String(n)
+}
+
 const devinDailyCost = computed(() => devinCostDisplay(devinUsage.value?.local_cost?.daily))
 const devinWeeklyCost = computed(() => devinCostDisplay(devinUsage.value?.local_cost?.weekly))
 

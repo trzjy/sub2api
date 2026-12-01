@@ -1,5 +1,5 @@
 {
- "captured_at": "2026-11-17",
+ "captured_at": "2026-12-02",
  "prices": {
   "adaptive": {
    "cached_input": 0.1,
@@ -5318,6 +5318,16 @@
   },
   "swe-1-7-medium": {
    "cached_input": 0.2,
+   "input": 0.5,
+   "output": 2.5
+  },
+  "swe-2-1-high": {
+   "cached_input": 0.05,
+   "input": 0.5,
+   "output": 2.5
+  },
+  "swe-2-1-medium": {
+   "cached_input": 0.05,
    "input": 0.5,
    "output": 2.5
   },

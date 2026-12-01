@@ -48,13 +48,26 @@ func (t devinPriceTable) lookup(model string) (devinPrice, bool) {
 	return p, ok
 }
 
+// DevinLocalCostModel 是单个窗口内某个上游模型的用量明细。
+// 用于回答"这个模型分流了多少"——比如伪装成 deepseek 的 swe-2-1 系列。
+// Tokens 是四类 token 之和（input + output + cache creation + cache read）；
+// Priced=false 表示该模型不在官方单价快照里，USD 恒为 0（不猜价格）。
+type DevinLocalCostModel struct {
+	Model    string  `json:"model"`
+	Requests int64   `json:"requests"`
+	Tokens   int64   `json:"tokens"`
+	USD      float64 `json:"usd"`
+	Priced   bool    `json:"priced"`
+}
+
 // DevinLocalCost 是单个窗口内我们网关按官方单价 × 本网关 token 折算出的用量费用。
 type DevinLocalCost struct {
-	WindowStart    time.Time `json:"window_start"`
-	WindowEnd      time.Time `json:"window_end"`
-	USD            float64   `json:"usd"`
-	PricedModels   []string  `json:"priced_models"`
-	UnpricedModels []string  `json:"unpriced_models"`
+	WindowStart    time.Time            `json:"window_start"`
+	WindowEnd      time.Time            `json:"window_end"`
+	USD            float64              `json:"usd"`
+	PricedModels   []string             `json:"priced_models"`
+	UnpricedModels []string             `json:"unpriced_models"`
+	Models         []DevinLocalCostModel `json:"models"`
 }
 
 // DevinLocalCostWindows 按上游用量窗口分别给出折算，口径与 Daily/Weekly 一致：
@@ -70,9 +83,18 @@ type DevinLocalCostWindows struct {
 func devinLocalCostForStats(stats []usagestats.ModelStat, priceLookup func(string) (devinPrice, bool)) *DevinLocalCost {
 	result := &DevinLocalCost{}
 	for _, st := range stats {
+		// 明细对所有模型都记，包括未定价模型——它们正是"免费分流"的部分（如 swe-2-1）。
+		// Tokens 口径与本站用量展示保持一致：四类 token 全算。
+		detail := DevinLocalCostModel{
+			Model:    st.Model,
+			Requests: st.Requests,
+			Tokens:   st.TotalTokens,
+		}
 		price, ok := priceLookup(st.Model)
 		if !ok {
 			result.UnpricedModels = append(result.UnpricedModels, st.Model)
+			detail.Priced = false
+			result.Models = append(result.Models, detail)
 			continue
 		}
 		// 缓存写入（cache_creation）按输入价计：Devin 官方价目只给 input / cached_input / output
@@ -83,6 +105,9 @@ func devinLocalCostForStats(stats []usagestats.ModelStat, priceLookup func(strin
 			float64(st.CacheCreationTokens)*price.Input/1e6
 		result.USD += cost
 		result.PricedModels = append(result.PricedModels, st.Model)
+		detail.Priced = true
+		detail.USD = cost
+		result.Models = append(result.Models, detail)
 	}
 	return result
 }
