@@ -1405,7 +1405,7 @@ func (s *CursorExecutionService) notifyAccountRejectProbe(ctx context.Context, a
 	lg := logger.FromContext(ctx)
 	reqID, _ := ctx.Value(ctxkey.RequestID).(string)
 	go func() {
-		probeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		probeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		defer func() {
 			if r := recover(); r != nil {
