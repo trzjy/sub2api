@@ -1222,6 +1222,14 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	if isOpenAIContextWindowError(upstreamMsg, body) && clientMsg != "" {
 		errMsg = clientMsg
 	}
+	// 上游内容审核拒绝（含 Devin 200 错误信封）换中文终态文案：只改 message 文本，
+	// 状态码 / error.type / code / 换号语义全部保持上游原义。判定函数与换号判定
+	// IsOpenAIContentScreeningRejection 刻意分开（后者仅 400 + 换号用，话术表不含新词）。
+	// 2026-12-02 实测本条路径（permission_denied + blocked by our content policy）走此处，
+	// 而非 openAIUpstreamClientMessage —— 后者算出的 clientMsg 在本路径从未被消费。
+	if IsContentScreeningRejectionForClientMessage(resp.StatusCode, upstreamMsg, body) {
+		errMsg = OpenAIContentScreeningClientMessage()
+	}
 
 	c.JSON(statusCode, gin.H{
 		"error": gin.H{

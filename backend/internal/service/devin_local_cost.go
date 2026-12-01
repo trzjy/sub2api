@@ -48,6 +48,15 @@ func (t devinPriceTable) lookup(model string) (devinPrice, bool) {
 	return p, ok
 }
 
+// devinQuotaExemptModels 是官方 GetUserStatus 不计入额度（显示 0）的上游模型。
+// 这批模型的消耗不会体现在官方进度条里，本站才按公开价折算，补上这段"看不见的用量"。
+// 其他模型的消耗官方进度条已经呈现，本站不重复折算，避免两笔账混在一起。
+// 官方新增免费模型时只改这一处。
+var devinQuotaExemptModels = map[string]struct{}{
+	"swe-2-1-medium": {},
+	"swe-2-1-high":   {},
+}
+
 // DevinLocalCostModel 是单个窗口内某个上游模型的用量明细。
 // 用于回答"这个模型分流了多少"——比如伪装成 deepseek 的 swe-2-1 系列。
 // Tokens 是四类 token 之和（input + output + cache creation + cache read）；
@@ -132,7 +141,14 @@ func (s *AccountUsageService) devinLocalCostForWindow(
 	}
 	// stats 中的 Model 已是日志的 upstream_model，直接查表计价即可；
 	// 不得再经 account.GetMappedModel 映射，否则会按 requested 名算错价。
-	result := devinLocalCostForStats(stats, devinLocalPrices.lookup)
+	// 只折算官方显示 0 的免费模型：付费模型消耗已由官方进度条呈现，不必重复算账。
+	freeStats := make([]usagestats.ModelStat, 0, len(stats))
+	for _, st := range stats {
+		if _, ok := devinQuotaExemptModels[st.Model]; ok {
+			freeStats = append(freeStats, st)
+		}
+	}
+	result := devinLocalCostForStats(freeStats, devinLocalPrices.lookup)
 	result.WindowStart = windowStart
 	result.WindowEnd = windowEnd
 	return result, nil

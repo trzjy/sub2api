@@ -176,19 +176,20 @@ func TestDevinLocalCostModelsDetail(t *testing.T) {
 
 // TestDevinLocalCostUsesUpstreamModel 验证 r22 must_fix #1：按 upstream_model 计价。
 // 构造“requested 名与 upstream 名不同”的反例：账号 model_mapping 会把 upstream
-// 真名 claude-5-fable-high($10/M) 改写成廉价的 gemini-4-hydrogen-xhigh($1.5/M)。
-// 正确实现必须忽略该映射、直接用 upstream 名计价（$10），且 source 必须为 "upstream"。
+// 真名 swe-2-1-medium($0.5/M，官方显示 0 的免费模型) 改写成 deepseek-flash。
+// 正确实现必须忽略该映射、直接用 upstream 名识别免费模型并计价（$0.5），
+// 若误按 requested 名则会被过滤掉（USD=0）；source 必须为 "upstream"。
 func TestDevinLocalCostUsesUpstreamModel(t *testing.T) {
 	stub := &devinUpstreamStatsStub{
 		stats: []usagestats.ModelStat{
-			{Model: "claude-5-fable-high", InputTokens: 1_000_000},
+			{Model: "swe-2-1-medium", InputTokens: 1_000_000},
 		},
 	}
 	account := &Account{
 		ID: 123,
 		Credentials: map[string]any{
 			"model_mapping": map[string]any{
-				"claude-5-fable-high": "gemini-4-hydrogen-xhigh",
+				"swe-2-1-medium": "deepseek-flash",
 			},
 		},
 	}
@@ -204,11 +205,11 @@ func TestDevinLocalCostUsesUpstreamModel(t *testing.T) {
 	require.Equal(t, "upstream", stub.gotSource)
 	require.Equal(t, int64(123), stub.gotAcctID)
 
-	// 计价用 upstream 返回的模型名，而非被映射后的 requested 名。
+	// 用 upstream 名识别免费模型并计价，而非被映射后的 requested 名。
 	require.NotNil(t, lc.Daily)
 	require.NotNil(t, lc.Weekly)
-	require.Equal(t, []string{"claude-5-fable-high"}, lc.Daily.PricedModels)
-	require.InDelta(t, 10.0, lc.Daily.USD, 1e-9) // 若误按 gemini 价则为 1.5
+	require.Equal(t, []string{"swe-2-1-medium"}, lc.Daily.PricedModels)
+	require.InDelta(t, 0.5, lc.Daily.USD, 1e-9) // 若误按 requested 名会被过滤成 0
 
 	// Daily 窗口：起点 = reset-24h，终点 = now（不是 reset）。
 	require.Equal(t, reset.Add(-24*time.Hour), lc.Daily.WindowStart)
@@ -216,6 +217,29 @@ func TestDevinLocalCostUsesUpstreamModel(t *testing.T) {
 	require.False(t, lc.Daily.WindowEnd.After(time.Now().UTC().Add(time.Minute)))
 	// Weekly 窗口独立按 7d 倒推（本用例未给 WeeklyResetAt，退化为 now-7d）。
 	require.InDelta(t, float64(7*24*time.Hour), float64(lc.Weekly.WindowEnd.Sub(lc.Weekly.WindowStart)), float64(time.Minute))
+}
+
+// TestDevinLocalCostOnlyQuotaExemptModels 验证只折算官方显示 0 的免费模型：
+// 付费模型（官方进度条已呈现）不进明细、不计 USD，避免两笔账混在一起。
+func TestDevinLocalCostOnlyQuotaExemptModels(t *testing.T) {
+	stub := &devinUpstreamStatsStub{
+		stats: []usagestats.ModelStat{
+			{Model: "gemini-4-argon-high", InputTokens: 50_000_000},   // 付费，官方进度条已计
+			{Model: "swe-2-1-medium", InputTokens: 10_000_000},          // 免费，官方显示 0
+			{Model: "swe-2-1-high", InputTokens: 1_000_000},             // 免费，官方显示 0
+			{Model: "claude-opus-5-5-high-fast", InputTokens: 5_000_000}, // 付费，官方进度条已计
+		},
+	}
+	svc := &AccountUsageService{usageLogRepo: stub}
+	lc, err := svc.computeDevinLocalCost(context.Background(), &Account{ID: 1}, &DevinAccountStatus{})
+	require.NoError(t, err)
+	require.NotNil(t, lc)
+
+	require.Equal(t, []string{"swe-2-1-medium", "swe-2-1-high"}, lc.Daily.PricedModels)
+	require.Len(t, lc.Daily.Models, 2)
+	// 10M×0.5/M + 1M×0.5/M = 5.5；付费模型一分不算。
+	require.InDelta(t, 5.5, lc.Daily.USD, 1e-9)
+	require.Empty(t, lc.Daily.UnpricedModels)
 }
 
 // TestDevinLocalCostQueryErrorPropagates 验证 r22 must_fix #2：
