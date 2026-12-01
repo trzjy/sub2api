@@ -1394,22 +1394,30 @@ func (s *CursorExecutionService) notifyAccountExhausted(ctx context.Context, acc
 }
 
 // notifyAccountRejectProbe 调用装配层注入的后台探测排程回调（未注入时 no-op）。
-// 排程是旁路副作用：error 与 panic 都只记 Warn，任何异常都不得改变主链路的错误链与
-// 换号语义，也不得阻塞用户请求。
+// 排程是旁路副作用：用户换号后立即返回，不等待任何 DB/调度操作；handler 在后台
+// goroutine 内用脱离用户 ctx 的 context.Background()+5s 超时执行，写库失败只记 Warn，
+// 不重试、不持久化保证。error 与 panic 都不改变主链路的错误链与换号语义。
 func (s *CursorExecutionService) notifyAccountRejectProbe(ctx context.Context, accountID int64, reason, originalModel string) {
 	if s == nil || s.accountRejectProbeHandler == nil {
 		return
 	}
-	defer func() {
-		if r := recover(); r != nil {
-			cursorPhaseLog(ctx, zapcore.WarnLevel, "cursor_account_reject_probe_handler_panic", originalModel,
-				zap.Int64("account_id", accountID), zap.Any("panic", r))
+	// 日志标识在派发前捕获：后台 goroutine 不再读用户 ctx / gin.Context。
+	lg := logger.FromContext(ctx)
+	reqID, _ := ctx.Value(ctxkey.RequestID).(string)
+	go func() {
+		probeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		defer func() {
+			if r := recover(); r != nil {
+				cursorPhaseLogFields(lg, zapcore.WarnLevel, "cursor_account_reject_probe_handler_panic", originalModel, reqID,
+					zap.Int64("account_id", accountID), zap.Any("panic", r))
+			}
+		}()
+		if err := s.accountRejectProbeHandler(probeCtx, accountID, reason); err != nil {
+			cursorPhaseLogFields(lg, zapcore.WarnLevel, "cursor_account_reject_probe_schedule_failed", originalModel, reqID,
+				zap.Int64("account_id", accountID), zap.Error(err))
 		}
 	}()
-	if err := s.accountRejectProbeHandler(ctx, accountID, reason); err != nil {
-		cursorPhaseLog(ctx, zapcore.WarnLevel, "cursor_account_reject_probe_schedule_failed", originalModel,
-			zap.Int64("account_id", accountID), zap.Error(err))
-	}
 }
 
 // finishHTTPOutput 收尾本 HTTP 的写出。

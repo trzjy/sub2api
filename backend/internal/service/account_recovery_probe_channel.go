@@ -18,8 +18,11 @@ const (
 	accountRecoveryRoundBudget = 300 * time.Second
 	// accountRecoveryLockContentionDelay 是争锁失败时 probe_due_at 的确定重排间隔。
 	accountRecoveryLockContentionDelay = 60 * time.Second
-	// accountRecoveryChannelConcurrency 是新通道的并发上限。
+	// accountRecoveryChannelConcurrency 是新通道的总并发上限。
 	accountRecoveryChannelConcurrency = 8
+	// accountRecoveryCursorConcurrency 是 cursor 账号的专属并发上限：cursor 额度查询
+	// 最长 180s，单独限额，避免长查询叠加打满上游；与总量上限彼此独立。
+	accountRecoveryCursorConcurrency = 4
 )
 
 // accountRecoveryProbeLockTTL 覆盖单账号临界区上界并留余量：
@@ -68,31 +71,33 @@ func (p *AccountHealthRecoveryProbeService) RunRecoveryChannel(ctx context.Conte
 		return
 	}
 
-	sem := make(chan struct{}, accountRecoveryChannelConcurrency)
+	// 派活的人不排队：循环只做非阻塞派发，名额由每个探测 goroutine 自己去领。
+	// totalSem 控总量，cursorSem 只约束 cursor；两者独立，cursor 探满不挡别的号。
+	totalSem := make(chan struct{}, accountRecoveryChannelConcurrency)
+	cursorSem := make(chan struct{}, accountRecoveryCursorConcurrency)
 	var wg sync.WaitGroup
 	for _, acc := range candidates {
 		if roundCtx.Err() != nil {
 			break
 		}
 		acc := acc
-		// cursor 额度查询最长 180s：单独限并发 4，避免长查询叠加打满上游。
-		limit := accountRecoveryChannelConcurrency
-		if acc.Platform == PlatformCursor {
-			limit = 4
-		}
-		if len(sem) >= limit {
-			select {
-			case <-roundCtx.Done():
-				continue
-			case sem <- struct{}{}:
-			}
-		} else {
-			sem <- struct{}{}
-		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			defer func() { <-sem }()
+			select {
+			case <-roundCtx.Done():
+				return
+			case totalSem <- struct{}{}:
+			}
+			defer func() { <-totalSem }()
+			if acc.Platform == PlatformCursor {
+				select {
+				case <-roundCtx.Done():
+					return
+				case cursorSem <- struct{}{}:
+				}
+				defer func() { <-cursorSem }()
+			}
 			p.probeRecoveryAccount(roundCtx, acc, owner)
 		}()
 	}

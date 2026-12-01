@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // cursorRejectProbeRepoStub 是 accountRecoveryRepository 的最小桩。
@@ -55,10 +57,10 @@ func TestCursorRejectProbeScheduledOnlyOnFailover(t *testing.T) {
 		id     int64
 		reason string
 	}
-	var calls []call
+	callsCh := make(chan call, 8)
 	svc := &CursorExecutionService{}
 	svc.SetAccountRejectProbeHandler(func(_ context.Context, id int64, reason string) error {
-		calls = append(calls, call{id: id, reason: reason})
+		callsCh <- call{id: id, reason: reason}
 		return nil
 	})
 
@@ -74,22 +76,22 @@ func TestCursorRejectProbeScheduledOnlyOnFailover(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			before := len(calls)
 			session := &cursorSessionRecord{bodyPublished: tc.body, deliveredBatchSeq: tc.batches}
 			err := svc.cursorParameterUnsupportedFailover(baseErr, session, acc, ctx, "cursor-sonnet")
 			require.ErrorIs(t, err, ErrCursorUpstreamParameterUnsupported, "原错误链必须保留")
 			var fe *UpstreamFailoverError
 			require.Equal(t, tc.want, errors.As(err, &fe), "换号门禁须与探测排程门禁一致")
-			if tc.want {
-				require.Len(t, calls, before+1, "确实换号时必须排程一次后台探测")
-				require.Equal(t, int64(42), calls[before].id)
-				require.Equal(t, "upstream_rejected_model_parameters", calls[before].reason)
-			} else {
-				require.Len(t, calls, before, "mid-stream 不得排程探测")
-			}
 		})
 	}
-	require.Len(t, calls, 1)
+	// 排程已异步化：等待唯一一次回调落定再核对参数与次数。
+	select {
+	case got := <-callsCh:
+		require.Equal(t, int64(42), got.id)
+		require.Equal(t, "upstream_rejected_model_parameters", got.reason)
+	case <-time.After(2 * time.Second):
+		t.Fatal("确实换号时后台排程未触发")
+	}
+	require.Len(t, callsCh, 0, "mid-stream 不得排程探测，整体只能排程一次")
 	require.Equal(t, 3, phaseCount(logs, "cursor_unsupported_model_parameters_detected"))
 	require.Equal(t, 1, phaseCount(logs, "cursor_unsupported_model_parameters_failover"))
 }
@@ -127,7 +129,7 @@ func TestCursorRejectProbeHandlerErrorWarnOnly(t *testing.T) {
 	require.ErrorIs(t, err, ErrCursorUpstreamParameterUnsupported)
 	var fe *UpstreamFailoverError
 	require.ErrorAs(t, err, &fe)
-	require.Equal(t, 1, phaseCount(logs, "cursor_account_reject_probe_schedule_failed"))
+	waitForPhaseCount(t, logs, "cursor_account_reject_probe_schedule_failed", 1)
 }
 
 // TestCursorRejectProbeHandlerPanicWarnOnly 覆盖回调 panic：只记 Warn，不改主流程。
@@ -145,7 +147,7 @@ func TestCursorRejectProbeHandlerPanicWarnOnly(t *testing.T) {
 	require.ErrorIs(t, err, ErrCursorUpstreamParameterUnsupported)
 	var fe *UpstreamFailoverError
 	require.ErrorAs(t, err, &fe)
-	require.Equal(t, 1, phaseCount(logs, "cursor_account_reject_probe_handler_panic"))
+	waitForPhaseCount(t, logs, "cursor_account_reject_probe_handler_panic", 1)
 }
 
 // TestCursorRejectProbeEndToEndOnExecute 覆盖唯一执行入口：用户请求遇到参数拒绝换号时
@@ -153,13 +155,13 @@ func TestCursorRejectProbeHandlerPanicWarnOnly(t *testing.T) {
 func TestCursorRejectProbeEndToEndOnExecute(t *testing.T) {
 	ctx, _ := cursorPhaseObserverCtx(t, "req-reject-probe-e2e")
 	svc, c := newCursorRLStopService(t, cursorNoticeBody(t, cursorNoticeWithEvent))
-	var calls int
-	var gotID int64
-	var gotReason string
+	type e2eCall struct {
+		id     int64
+		reason string
+	}
+	done := make(chan e2eCall, 1)
 	svc.cursorExecution.SetAccountRejectProbeHandler(func(_ context.Context, id int64, reason string) error {
-		calls++
-		gotID = id
-		gotReason = reason
+		done <- e2eCall{id: id, reason: reason}
 		return nil
 	})
 
@@ -170,9 +172,14 @@ func TestCursorRejectProbeEndToEndOnExecute(t *testing.T) {
 	require.Nil(t, res, "参数拒绝不得返回成功结果")
 	var fe *UpstreamFailoverError
 	require.ErrorAs(t, err, &fe)
-	require.Equal(t, 1, calls, "确实换号时必须排程一次后台探测")
-	require.Equal(t, int64(1), gotID)
-	require.Equal(t, "upstream_rejected_model_parameters", gotReason)
+	select {
+	case got := <-done:
+		require.Equal(t, int64(1), got.id)
+		require.Equal(t, "upstream_rejected_model_parameters", got.reason)
+	case <-time.After(2 * time.Second):
+		t.Fatal("确实换号时后台排程未触发")
+	}
+	require.Len(t, done, 0, "整体只能排程一次")
 }
 
 // TestRegisterCursorParameterRejectProbeSchedulesTransientProbe 实证排程走的是既有
@@ -223,4 +230,63 @@ func TestScheduleCursorParameterRejectProbeWiring(t *testing.T) {
 	require.Equal(t, 1, stub.calls)
 	require.Equal(t, int64(43), stub.accountID)
 	require.Equal(t, recoveryModeTransient, stub.mode)
+}
+
+// waitForPhaseCount 等待后台 goroutine 写完阶段日志再断言（排程已异步化）。
+func waitForPhaseCount(t *testing.T, logs *observer.ObservedLogs, phase string, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if phaseCount(logs, phase) >= want {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	require.Equal(t, want, phaseCount(logs, phase), "phase %s 未在超时内出现", phase)
+}
+
+// TestCursorRejectProbeHandlerRunsOffUserContext 实证用户请求不等数据库：handler 阻塞
+// 期间换号路径立即返回；用户 ctx 取消后后台 handler 的 ctx 仍有效（Background 重挂）。
+func TestCursorRejectProbeHandlerRunsOffUserContext(t *testing.T) {
+	ctx, _ := cursorPhaseObserverCtx(t, "req-reject-probe-async")
+	userCtx, cancelUser := context.WithCancel(ctx)
+	acc := cursorOutboundAccount(1, 42, "")
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer unblock()
+	// 兜底放行：同步实现下调用方会被 handler 卡住，2s 后自动放行让断言快速失败而非挂死。
+	time.AfterFunc(2*time.Second, unblock)
+	probeCtxErr := make(chan error, 1)
+
+	svc := &CursorExecutionService{}
+	svc.SetAccountRejectProbeHandler(func(probeCtx context.Context, _ int64, _ string) error {
+		close(entered)
+		<-release
+		probeCtxErr <- probeCtx.Err()
+		return nil
+	})
+
+	start := time.Now()
+	err := svc.cursorParameterUnsupportedFailover(
+		&CursorParameterUnsupportedError{Template: cursorNoticeWithEvent, EventID: "8"},
+		&cursorSessionRecord{}, acc, userCtx, "cursor-sonnet")
+	elapsed := time.Since(start)
+	cancelUser()
+
+	require.ErrorIs(t, err, ErrCursorUpstreamParameterUnsupported, "错误链不因异步排程改变")
+	require.Less(t, elapsed, 200*time.Millisecond, "用户请求不得等待后台排程/写库")
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("后台排程未启动")
+	}
+	unblock()
+	select {
+	case e := <-probeCtxErr:
+		require.NoError(t, e, "后台 handler 的 ctx 必须脱离用户 ctx")
+	case <-time.After(2 * time.Second):
+		t.Fatal("后台排程未完成")
+	}
 }
