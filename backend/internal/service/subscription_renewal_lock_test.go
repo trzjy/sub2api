@@ -6,15 +6,22 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/stretchr/testify/require"
 )
 
 type lockingRenewalRepo struct {
 	userSubRepoNoop
-	mu        sync.Mutex
-	stale     UserSubscription
-	current   UserSubscription
-	lockReads int
+	mu                 sync.Mutex
+	stale              UserSubscription
+	current            UserSubscription
+	lockReads          int
+	resetCalls         int
+	resetDaily         bool
+	resetWeekly        bool
+	resetMonthly       bool
+	resetDailyStart    time.Time
+	resetPeriodicStart time.Time
 }
 
 func (r *lockingRenewalRepo) ExistsByUserIDAndGroupID(context.Context, int64, int64) (bool, error) {
@@ -69,6 +76,30 @@ func (r *lockingRenewalRepo) Update(_ context.Context, sub *UserSubscription) er
 	return nil
 }
 
+func (r *lockingRenewalRepo) ResetUsageWindows(_ context.Context, _ int64, resetDaily, resetWeekly, resetMonthly bool, dailyStart, periodicStart time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.resetCalls++
+	r.resetDaily = resetDaily
+	r.resetWeekly = resetWeekly
+	r.resetMonthly = resetMonthly
+	r.resetDailyStart = dailyStart
+	r.resetPeriodicStart = periodicStart
+	if resetDaily {
+		r.current.DailyUsageUSD = 0
+		r.current.DailyWindowStart = &dailyStart
+	}
+	if resetWeekly {
+		r.current.WeeklyUsageUSD = 0
+		r.current.WeeklyWindowStart = &periodicStart
+	}
+	if resetMonthly {
+		r.current.MonthlyUsageUSD = 0
+		r.current.MonthlyWindowStart = &periodicStart
+	}
+	return nil
+}
+
 func TestAssignOrExtendSubscriptionUsesLockedCurrentRow(t *testing.T) {
 	now := time.Date(2026, 8, 2, 12, 0, 0, 0, time.UTC)
 	lockedExpiry := now.AddDate(0, 0, 20)
@@ -93,14 +124,60 @@ func TestAssignOrExtendSubscriptionUsesLockedCurrentRow(t *testing.T) {
 	require.Equal(t, lockedExpiry.AddDate(0, 0, 5), sub.ExpiresAt)
 	require.Equal(t, SubscriptionStatusActive, sub.Status)
 	require.Equal(t, "current\nrenewed", sub.Notes)
-	require.Equal(t, windowStart, *sub.DailyWindowStart)
-	require.Equal(t, float64(4), sub.DailyUsageUSD)
+	require.Equal(t, timezone.StartOfDay(now), *sub.DailyWindowStart)
+	require.Equal(t, float64(0), sub.DailyUsageUSD)
+	require.Equal(t, 1, repo.resetCalls)
+	require.True(t, repo.resetDaily)
+	require.True(t, repo.resetWeekly)
+	require.True(t, repo.resetMonthly)
+	require.Equal(t, timezone.StartOfDay(now), repo.resetDailyStart)
+	require.Equal(t, now, repo.resetPeriodicStart)
+}
+
+func TestAssignOrExtendSubscriptionRenewalResetsUsageWindows(t *testing.T) {
+	now := time.Date(2026, 8, 2, 12, 30, 0, 0, time.UTC)
+	startsAt := now.AddDate(0, 0, -10)
+	initialExpiry := now.AddDate(0, 0, 5)
+	oldDailyStart := now.Add(-48 * time.Hour)
+	oldPeriodicStart := now.AddDate(0, 0, -3)
+	current := UserSubscription{
+		ID: 51, UserID: 61, GroupID: 71, StartsAt: startsAt, ExpiresAt: initialExpiry,
+		Status: SubscriptionStatusSuspended, Notes: "base",
+		DailyWindowStart: &oldDailyStart, WeeklyWindowStart: &oldPeriodicStart, MonthlyWindowStart: &oldPeriodicStart,
+		DailyUsageUSD: 12.5, WeeklyUsageUSD: 80, MonthlyUsageUSD: 300,
+	}
+	repo := &lockingRenewalRepo{stale: current, current: current}
+	svc := NewSubscriptionService(&subscriptionGroupRepoStub{group: &Group{ID: 71, SubscriptionType: SubscriptionTypeSubscription}}, repo, nil, nil, nil)
+	svc.now = func() time.Time { return now }
+
+	sub, extended, err := svc.AssignOrExtendSubscription(context.Background(), &AssignSubscriptionInput{
+		UserID: 61, GroupID: 71, ValidityDays: 9, Notes: "renew-note",
+	})
+
+	require.NoError(t, err)
+	require.True(t, extended)
+	require.Equal(t, float64(0), sub.DailyUsageUSD)
+	require.Equal(t, float64(0), sub.WeeklyUsageUSD)
+	require.Equal(t, float64(0), sub.MonthlyUsageUSD)
+	require.Equal(t, timezone.StartOfDay(now), *sub.DailyWindowStart)
+	require.Equal(t, now, *sub.WeeklyWindowStart)
+	require.Equal(t, now, *sub.MonthlyWindowStart)
+	require.Equal(t, 1, repo.resetCalls)
+	require.True(t, repo.resetDaily)
+	require.True(t, repo.resetWeekly)
+	require.True(t, repo.resetMonthly)
+	require.Equal(t, timezone.StartOfDay(now), repo.resetDailyStart)
+	require.Equal(t, now, repo.resetPeriodicStart)
+	require.Equal(t, initialExpiry.AddDate(0, 0, 9), sub.ExpiresAt)
+	require.Equal(t, startsAt, sub.StartsAt)
+	require.Equal(t, SubscriptionStatusActive, sub.Status)
+	require.Equal(t, "base\nrenew-note", sub.Notes)
 }
 
 func TestAssignOrExtendSubscriptionSerializedRenewalsAccumulateDays(t *testing.T) {
 	now := time.Date(2026, 8, 2, 12, 0, 0, 0, time.UTC)
 	initialExpiry := now.AddDate(0, 0, 10)
-	stale := UserSubscription{ID: 17, UserID: 21, GroupID: 23, StartsAt: now, ExpiresAt: initialExpiry, Status: SubscriptionStatusActive}
+	stale := UserSubscription{ID: 17, UserID: 21, GroupID: 23, StartsAt: now, ExpiresAt: initialExpiry, Status: SubscriptionStatusActive, DailyUsageUSD: 3, WeeklyUsageUSD: 7, MonthlyUsageUSD: 11}
 	repo := &lockingRenewalRepo{stale: stale, current: stale}
 	svc := NewSubscriptionService(&subscriptionGroupRepoStub{group: &Group{ID: 23, SubscriptionType: SubscriptionTypeSubscription}}, repo, nil, nil, nil)
 	svc.now = func() time.Time { return now }
@@ -112,7 +189,11 @@ func TestAssignOrExtendSubscriptionSerializedRenewalsAccumulateDays(t *testing.T
 	require.NoError(t, err)
 
 	require.Equal(t, 2, repo.lockReads)
+	require.Equal(t, 2, repo.resetCalls)
 	require.Equal(t, initialExpiry.AddDate(0, 0, 14), second.ExpiresAt)
+	require.Equal(t, float64(0), second.DailyUsageUSD)
+	require.Equal(t, float64(0), second.WeeklyUsageUSD)
+	require.Equal(t, float64(0), second.MonthlyUsageUSD)
 }
 
 func TestExtendSubscriptionUsesLockedCurrentRow(t *testing.T) {

@@ -336,6 +336,11 @@ func (s *SubscriptionService) updateExistingSubscriptionTerm(
 			return fmt.Errorf("extend subscription: %w", err)
 		}
 
+		// 续订未过期订阅时立即重置日/周/月额度
+		if err := s.userSubRepo.ResetUsageWindows(txCtx, existingSub.ID, true, true, true, timezone.StartOfDay(now), now); err != nil {
+			return fmt.Errorf("reset subscription quota on renewal: %w", err)
+		}
+
 		// 如果订阅被暂停，恢复为 active 状态
 		if existingSub.Status != SubscriptionStatusActive {
 			if err := s.userSubRepo.UpdateStatus(txCtx, existingSub.ID, SubscriptionStatusActive); err != nil {
