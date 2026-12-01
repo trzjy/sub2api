@@ -541,21 +541,6 @@
           >
             {{ t('admin.accounts.usageWindow.windows.daily') }} · {{ devinDailyCost.text }}{{ devinDailyCost.unpricedText }}
           </div>
-          <div
-            v-if="devinDailyCost?.models?.length"
-            data-test="devin-daily-models"
-            class="space-y-0.5"
-          >
-            <div
-              v-for="m in devinDailyCost.models"
-              :key="m.label"
-              class="truncate text-[9px] text-gray-400 dark:text-gray-500"
-              :title="m.title"
-            >
-              {{ m.label }}
-            </div>
-          </div>
-
           <UsageProgressBar
             v-if="devinWeeklyBar"
             :label="t('admin.accounts.usageWindow.windows.weekly')"
@@ -589,21 +574,6 @@
             {{ t('admin.accounts.usageWindow.windows.weekly') }} · {{ devinWeeklyCost.text }}{{ devinWeeklyCost.unpricedText }}
           </div>
           <div
-            v-if="devinWeeklyCost?.models?.length"
-            data-test="devin-weekly-models"
-            class="space-y-0.5"
-          >
-            <div
-              v-for="m in devinWeeklyCost.models"
-              :key="m.label"
-              class="truncate text-[9px] text-gray-400 dark:text-gray-500"
-              :title="m.title"
-            >
-              {{ m.label }}
-            </div>
-          </div>
-
-          <div
             v-if="devinFetchedAtLabel"
             data-test="devin-freshness"
             class="text-[10px] text-gray-400"
@@ -614,6 +584,60 @@
               · {{ t('admin.accounts.usageWindow.stale') }}
             </span>
           </div>
+
+          <!-- 明细不铺在列表里，管理员点开才看，避免撑爆用量窗口列 -->
+          <button
+            v-if="devinHasModelDetail"
+            type="button"
+            data-test="devin-usage-detail-btn"
+            class="mt-0.5 inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[9px] font-medium text-blue-600 hover:bg-blue-50 dark:text-blue-400 dark:hover:bg-blue-900/30 transition-colors"
+            @click="showDevinDetail = true"
+          >
+            用量详情
+          </button>
+
+        <BaseDialog
+          :show="showDevinDetail"
+          title="用量详情 · 按模型分流"
+          width="wide"
+          @close="showDevinDetail = false"
+        >
+          <div class="space-y-5">
+            <section v-for="w in devinDetailWindows" :key="w.label">
+              <h4 class="mb-2 text-sm font-semibold text-gray-800 dark:text-gray-100">
+                {{ w.label }} · {{ w.text }}
+              </h4>
+              <div class="overflow-x-auto rounded-lg border border-gray-200 dark:border-dark-600">
+                <table class="w-full min-w-[520px] text-left text-xs">
+                  <thead class="bg-gray-50 text-gray-500 dark:bg-dark-700/50 dark:text-gray-400">
+                    <tr>
+                      <th class="px-3 py-2 font-medium">模型</th>
+                      <th class="px-3 py-2 font-medium">Token</th>
+                      <th class="px-3 py-2 font-medium">请求次数</th>
+                      <th class="px-3 py-2 font-medium">折算费用</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-gray-100 dark:divide-dark-700">
+                    <tr
+                      v-for="m in w.models"
+                      :key="m.model"
+                      class="text-gray-700 dark:text-gray-200"
+                    >
+                      <td class="px-3 py-2 font-mono text-[11px]">{{ m.model }}</td>
+                      <td class="px-3 py-2" :title="`${(m.tokens ?? 0).toLocaleString()} token`">
+                        {{ formatTokenCompact(m.tokens ?? 0) }}
+                      </td>
+                      <td class="px-3 py-2">{{ (m.requests ?? 0).toLocaleString() }}</td>
+                      <td class="px-3 py-2">
+                        {{ m.priced ? `$${(m.usd ?? 0).toFixed(4)}` : '免费（无官方单价）' }}
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </div>
+        </BaseDialog>
 
         </template>
         <div v-else class="text-xs text-gray-400">-</div>
@@ -1024,6 +1048,7 @@ import { formatCompactNumber, formatDateOnly } from '@/utils/format'
 import { parseCodeBuddyCredit, parseCodeBuddyCreditError } from '@/utils/codebuddyCredit'
 import { isOfficialGeminiBaseUrl } from '@/utils/geminiExplicitCache'
 import { supportsAccountQuota } from '@/utils/accountQuota'
+import BaseDialog from '@/components/common/BaseDialog.vue'
 import UsageProgressBar from './UsageProgressBar.vue'
 import AccountQuotaInfo from './AccountQuotaInfo.vue'
 import OpenAIQuotaResetCell from './OpenAIQuotaResetCell.vue'
@@ -1775,6 +1800,11 @@ function devinCostDisplay(cost: {
     .filter((m) => Boolean(m.model))
     .sort((a, b) => (b.tokens ?? 0) - (a.tokens ?? 0))
     .map((m) => ({
+      model: String(m.model),
+      requests: m.requests ?? 0,
+      tokens: m.tokens ?? 0,
+      usd: m.usd ?? 0,
+      priced: m.priced ?? false,
       label: `${m.model} ${formatTokenCompact(m.tokens ?? 0)}${m.priced ? '' : '（免费）'} · ${m.requests ?? 0}次`,
       title: `${m.model}: ${(m.tokens ?? 0).toLocaleString()} token / ${m.requests ?? 0} 次 / ${(m.usd ?? 0).toFixed(4)} USD${m.priced ? '' : '（无官方单价，未计入折算）'}`
     }))
@@ -1795,6 +1825,20 @@ function formatTokenCompact(n: number): string {
 
 const devinDailyCost = computed(() => devinCostDisplay(devinUsage.value?.local_cost?.daily))
 const devinWeeklyCost = computed(() => devinCostDisplay(devinUsage.value?.local_cost?.weekly))
+
+// 明细默认不铺在列表里（太占列宽），仅在管理员点「用量详情」时弹窗展示。
+const showDevinDetail = ref(false)
+const devinHasModelDetail = computed(
+  () => Boolean(devinDailyCost.value?.models?.length || devinWeeklyCost.value?.models?.length)
+)
+const devinDetailWindows = computed(() =>
+  [
+    { label: t('admin.accounts.usageWindow.windows.daily'), cost: devinDailyCost.value },
+    { label: t('admin.accounts.usageWindow.windows.weekly'), cost: devinWeeklyCost.value }
+  ]
+    .filter((w) => Boolean(w.cost?.models?.length))
+    .map((w) => ({ label: w.label, text: w.cost!.text, models: w.cost!.models }))
+)
 
 // ===== CodeBuddy 积分额度（后端周期探测写入 account.Extra） =====
 // 解析逻辑抽到 @/utils/codebuddyCredit：影子行的「母账号余额」指示（AccountsView，方案 N6）
