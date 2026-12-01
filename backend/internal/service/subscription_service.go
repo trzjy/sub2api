@@ -339,7 +339,7 @@ func (s *SubscriptionService) updateExistingSubscriptionTerm(
 
 		// 续订未过期订阅时，仅当非天卡且月限额耗尽才重置日/周/月额度
 		if !existingSub.HasOneTimeDailyQuota() && group.HasMonthlyLimit() &&
-			existingSub.MonthlyUsageUSD >= *group.MonthlyLimitUSD-0.01 {
+			existingSub.MonthlyUsageUSD >= *group.MonthlyLimitUSD-0.1 {
 			if err := s.userSubRepo.ResetUsageWindows(txCtx, existingSub.ID, true, true, true, timezone.StartOfDay(now), now); err != nil {
 				return fmt.Errorf("reset subscription quota on renewal: %w", err)
 			}
