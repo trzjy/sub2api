@@ -1236,6 +1236,18 @@ func (s *CursorExecutionService) cursorResumeRebuildError(
 		// reason==cursorKeyRejectedReason 分支触发，不走 notifyAccountExhausted 的停调冷却。
 		reason = cursorKeyRejectedReason
 		matched = true
+	case errors.Is(err, ErrCursorProtocol):
+		// 2026-12-01 用户裁定：上游吐回协议坏帧（网关解析不了）属账号当下无法服务，
+		// 换号 + 冷却，不停号；号池还有正常号时让用户继续用，而不是把坏帧当用户错误甩 502。
+		// 帧级类别/序号已在 cursorFrameErrFields 留痕（frame_envelope 等），可观测不丢。
+		// 专属 phase 名同时作为本策略的部署标识串（旧版二进制无此串）。
+		session.mu.Lock()
+		frameModel := session.spec.requestedModel
+		session.mu.Unlock()
+		cursorPhaseLog(session.phaseContext(), zapcore.InfoLevel, "cursor_resume_protocol_frame_rebuild", frameModel,
+			zap.String("error_class", cursorStreamErrClass(err)))
+		reason = CursorUpstreamAccountFailureReason
+		matched = true
 	default:
 		if code, ok := cursorUpstreamStreamErrorCode(err); ok &&
 			(!isCursorBusinessErrorCode(code) || isCursorErrorOpenAICode(code)) {
@@ -8803,9 +8815,10 @@ func (s *CursorExecutionService) ResumeCursorSession(
 
 	if drainCh != nil {
 		// 真实跨 HTTP 会话：把恢复后的输出帧写出给当前 HTTP（自本附着起），直到真实终态。
-		// 只有正文携带可独立重建的完整历史时才允许把账号级失败包装成换号重建哨兵；
-		// 历史不完整（Responses 只有 previous_response_id）保持原失败关闭（方案 §2.3 / V6）。
-		return s.cursorDrainAttachedOutput(drainCh, drainWriter, drainReq, record, plan.historySupportsRebuild())
+		// 2026-12-01 用户裁定：续轮失败是否换号重建，不再看"历史是否完整"——账号不可用
+		// （停调/额度耗尽/坏帧）而号池还有正常号时，一律换号让用户继续用；号池空了另算。
+		// cursorResumeRebuildError 内部仍按"本 HTTP 未吐字节"守门，不会 mid-stream 拼接腐化。
+		return s.cursorDrainAttachedOutput(drainCh, drainWriter, drainReq, record, true)
 	}
 
 	return &ForwardResult{
@@ -10202,22 +10215,18 @@ func (s *CursorExecutionService) guardResumeEligibility(
 	// 2026-11-04 用户裁定：账号侧容量/额度类拒绝（号被停、卡过期/额度用完/被换/被改、
 	// 号被删、映射被改）一律不外显。终结旧会话后转成换号重建，用户在同一个 HTTP 里
 	// 无缝接着跑；只有平台/分组类拒绝才作为用户错误返回。
+	//
+	// 2026-12-01 用户裁定：账号不可用、号池还有正常号时，一律换号重建让用户继续用，
+	// 不再因"历史不完整"把用户钉死在 403/502 上（号池空了是另一条容量路径，另算）。
+	// history_complete 只作留痕，供事后观察重建时前文裁剪规模，不再作为准入闸门。
 	if denial.IsRebuild() {
-		// 历史不完整（典型：Responses 只给 previous_response_id、没带正文历史）时不许重建：
-		// 重开一局会丢上下文，比报错更糟（方案 §2.3）。这类仍按原拒绝返回。
-		if ticket.probe == nil || !ticket.probe.Plan.historySupportsRebuild() {
-			cursorPhaseLog(ctx, zapcore.WarnLevel, "session_resume_rebuild_skipped", ticket.Model,
-				zap.String("session_id", ticket.SessionID),
-				zap.String("deny_reason", denial.Reason),
-				zap.String("skip_reason", "history_incomplete"))
-			s.finishCursorSession(ticket.session, "resume_denied_"+denial.Reason)
-			return denial
-		}
+		historyComplete := ticket.probe != nil && ticket.probe.Plan.historySupportsRebuild()
 		cursorPhaseLog(ctx, zapcore.InfoLevel, "session_resume_rebuild", ticket.Model,
 			zap.String("session_id", ticket.SessionID),
 			zap.String("batch_id", ticket.BatchID),
 			zap.String("deny_reason", denial.Reason),
 			zap.String("rebuild_reason", string(denial.Rebuild)),
+			zap.Bool("history_complete", historyComplete),
 			zap.Int64("dead_account_id", account.ID))
 		// 与 P1 同一条收尾路径：同步 finalize 并等终结完成，避免重建撞上旧会话残留。
 		s.settleDeadSessionBeforeRebuild(ticket.session)

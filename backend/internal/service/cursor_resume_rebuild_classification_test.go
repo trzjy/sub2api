@@ -312,9 +312,10 @@ func TestGuardResumeEligibilityTurnsAccountDenialIntoRebuild(t *testing.T) {
 	require.Equal(t, cursorSessionClosed, cursorSessionStateOf(sess), "重建前必须把旧会话终结干净")
 }
 
-// 历史不完整（典型：Responses 只给 previous_response_id）时不许重建：重开一局会丢上下文，
-// 比报错更糟。这类仍按原拒绝返回，且旧会话同样要终结。
-func TestGuardResumeEligibilityRefusesRebuildWhenHistoryIncomplete(t *testing.T) {
+// 2026-12-01 用户裁定：历史不完整（典型：Responses 只给 previous_response_id）也不再
+// 阻止换号重建。账号停调/额度耗尽而号池还有正常号时，一律换号让用户继续用，号池空了另算；
+// 重开一局丢前文是可以接受的代价，把用户钉死在 403/502 上才是不可接受的。
+func TestGuardResumeEligibilityRebuildsEvenWhenHistoryIncomplete(t *testing.T) {
 	installCursorEligibilitySource(t, nil)
 	svc := newCursorEligibilityService(t, cursorEligibilityRepo(cursorEligibilityCode))
 	sess := cursorEligibilitySession(svc, cursorEligibilityCode)
@@ -324,11 +325,25 @@ func TestGuardResumeEligibilityRefusesRebuildWhenHistoryIncomplete(t *testing.T)
 	err := svc.guardResumeEligibility(context.Background(), buildCursorRebuildTicket(sess, account, false), account)
 
 	var rebuild *CursorResumeRebuildError
-	require.NotErrorAs(t, err, &rebuild, "历史不完整时不得重建（会丢上下文）")
-	status, reason := CursorResumeHTTPStatus(err)
-	require.Equal(t, 403, status)
-	require.Equal(t, "not_schedulable", reason)
+	require.ErrorAs(t, err, &rebuild, "历史不完整也必须换号重建，不得把用户钉死在 403")
+	require.Equal(t, account.ID, rebuild.DeadAccountID)
+	require.Equal(t, CursorUpstreamAccountFailureReason, rebuild.Reason)
 	require.Equal(t, cursorSessionClosed, cursorSessionStateOf(sess))
+}
+
+// 2026-12-01 用户裁定：上游吐回协议坏帧（网关解析不了）属账号当下无法服务，
+// 必须走换号重建，而不是把坏帧当用户错误回 502。
+func TestCursorResumeProtocolFrameErrorTriggersRebuild(t *testing.T) {
+	installCursorEligibilitySource(t, nil)
+	svc := newCursorEligibilityService(t, cursorEligibilityRepo(cursorEligibilityCode))
+	sess := cursorEligibilitySession(svc, cursorEligibilityCode)
+
+	frameErr := cursorFrameErrorf(cursorFrameEnvelope, "promised 9 bytes, received 4")
+	rebuild := svc.cursorResumeRebuildError(sess, frameErr, false)
+
+	require.NotNil(t, rebuild, "协议坏帧必须走换号重建")
+	require.Equal(t, CursorUpstreamAccountFailureReason, rebuild.Reason)
+	require.ErrorIs(t, rebuild.Err, ErrCursorProtocol, "原始协议错误必须保留在错误链里")
 }
 
 // A 类拒绝（分组不符）走原路：不重建、不换号，如实报错。
