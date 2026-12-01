@@ -42,6 +42,78 @@ var openAIContentScreeningMarkers = []string{
 	"blocked by content moderation",
 }
 
+// clientMessageOnlyScreeningMarkers 是**只用于下游文案改写**的话术，绝不进入换号判定。
+//
+// 2026-12-02 Devin HTTP 200 错误信封实测：
+//
+//	200 {"error":{"code":"permission_denied","message":"Your request was blocked by our content policy..."}}
+//
+// 为什么单独一张表（外审 must_fix）：openAIContentScreeningMarkers 同时被
+// IsOpenAIContentScreeningRejection（仅 400）→ isOpenAIUpstreamSafetyRejection →
+// shouldFailoverOpenAIUpstreamResponse 用于换号。把新话术加进共享表会让「400 + 该话术」
+// 从「不换号」变成「换号」，污染既有 400 换号语义（线上 7 天 1643 次多数换号成功、无感）。
+// 因此文案判定用两表并集，换号判定仍只用原表。
+var clientMessageOnlyScreeningMarkers = []string{
+	"blocked by our content policy",
+}
+
+// containsClientMessageOnlyMarker 判断文本是否含「仅文案」话术（小写子串匹配）。
+func containsClientMessageOnlyMarker(text string) bool {
+	if strings.TrimSpace(text) == "" {
+		return false
+	}
+	lower := strings.ToLower(text)
+	for _, marker := range clientMessageOnlyScreeningMarkers {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// containsContentScreeningMarkerForClientMessage 是文案判定的话术匹配口径：
+// 换号表（原 6 条） ∪ 文案专用表（新增 1 条）。只用于文案，不改换号表的语义。
+func containsContentScreeningMarkerForClientMessage(text string) bool {
+	return containsContentScreeningMarker(text) || containsClientMessageOnlyMarker(text)
+}
+
+// IsContentScreeningRejectionForClientMessage 判定一条上游错误是否该给下游换中文审核文案。
+//
+// 与 IsOpenAIContentScreeningRejection 刻意分开（沿用 isContextTooLargeForClientMessage
+// 与 isOpenAIContextWindowError 的分离先例）：
+//   - 本函数**只服务文案改写**，不参与换号判定；
+//   - 判定范围 = 400，或 200 且 body 带错误信封（error.code / error.message 任一存在）；
+//   - 200 必须带错误信封结构门槛，避免把正常成功响应（同样可能是合法 JSON）误判；
+//   - 话术匹配走结构化字段优先、不扫整包，避免把上游回显的请求内容误判成审核话术。
+func IsContentScreeningRejectionForClientMessage(statusCode int, msg string, body []byte) bool {
+	if statusCode != http.StatusBadRequest && statusCode != http.StatusOK {
+		return false
+	}
+	if statusCode == http.StatusOK {
+		if len(body) == 0 || !gjson.ValidBytes(body) {
+			return false
+		}
+		if !gjson.GetBytes(body, "error.code").Exists() && !gjson.GetBytes(body, "error.message").Exists() {
+			return false
+		}
+	}
+	if containsContentScreeningMarkerForClientMessage(msg) {
+		return true
+	}
+	if len(body) == 0 {
+		return false
+	}
+	for _, path := range []string{"error.message", "response.error.message", "message"} {
+		if containsContentScreeningMarkerForClientMessage(gjson.GetBytes(body, path).String()) {
+			return true
+		}
+	}
+	if !gjson.ValidBytes(body) && containsContentScreeningMarkerForClientMessage(string(body)) {
+		return true
+	}
+	return false
+}
+
 // IsOpenAIContentScreeningRejection 判定上游 400 是否为内容安全审核拒绝。
 //
 // msg 是上游错误消息（已在调用方解析），body 是原始响应体（可为空）。

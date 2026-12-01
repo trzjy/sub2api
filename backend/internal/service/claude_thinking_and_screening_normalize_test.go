@@ -106,3 +106,81 @@ func TestOpenAIContentScreeningClientMessageIsChinese(t *testing.T) {
 	require.NotEmpty(t, msg)
 	require.Contains(t, msg, "审核", "终态文案必须是中文，不能让用户看到英文原文")
 }
+
+// 2026-12-02 Devin 200 错误信封中文化：文案判定函数的边界用例。
+// 关键：新话术只在文案专用表，绝不进入 400 换号判定（外审 must_fix 锁定）。
+func TestIsContentScreeningRejectionForClientMessage(t *testing.T) {
+	const devinBody = `{"error":{"code":"permission_denied","message":"Your request was blocked by our content policy. Please remove sensitive or unsafe content from your prompt, memories, and other settings and try again."}}`
+	cases := []struct {
+		name   string
+		status int
+		msg    string
+		body   string
+		want   bool
+	}{
+		{
+			name:   "Devin 200 审核拒绝→命中",
+			status: 200,
+			msg:    "Your request was blocked by our content policy. Please remove sensitive or unsafe content from your prompt, memories, and other settings and try again.",
+			body:   devinBody,
+			want:   true,
+		},
+		{
+			name:   "Devin 200 上游内部错误→不得误判",
+			status: 200,
+			msg:    "an internal error occurred",
+			body:   `{"error":{"code":"permission_denied","message":"an internal error occurred"}}`,
+			want:   false,
+		},
+		{
+			name:   "200 普通业务错误→不得误判",
+			status: 200,
+			msg:    "model not found",
+			body:   `{"error":{"code":"model_not_found","message":"model not found"}}`,
+			want:   false,
+		},
+		{
+			name:   "200 无错误信封的合法 JSON→不得误判",
+			status: 200,
+			body:   `{"choices":[]}`,
+			want:   false,
+		},
+		{
+			name:   "400 新话术→文案判定仍命中",
+			status: 400,
+			msg:    "blocked by our content policy",
+			body:   `{"error":{"code":"permission_denied","message":"blocked by our content policy"}}`,
+			want:   true,
+		},
+		{
+			name:   "400 既有换号话术→文案判定命中",
+			status: 400,
+			body:   `{"error":{"code":"9","message":"safety check failed"}}`,
+			want:   true,
+		},
+		{
+			name:   "429 不进入文案判定",
+			status: 429,
+			msg:    "blocked by our content policy",
+			body:   devinBody,
+			want:   false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, IsContentScreeningRejectionForClientMessage(tc.status, tc.msg, []byte(tc.body)))
+		})
+	}
+}
+
+// 外审 must_fix 验收断言：新话术只进文案专用表，绝不改变 400 换号语义。
+func TestNewScreeningMarkerDoesNotChange400Failover(t *testing.T) {
+	const body = `{"error":{"code":"permission_denied","message":"blocked by our content policy"}}`
+	require.False(t, IsOpenAIContentScreeningRejection(400, "", []byte(body)),
+		"新话术不得进入 400 换号判定表")
+	require.True(t, IsContentScreeningRejectionForClientMessage(400, "", []byte(body)),
+		"新话术仍应命中文案改写")
+	// 既有换号话术保持原样
+	require.True(t, IsOpenAIContentScreeningRejection(400, "", []byte(`{"error":{"code":"9","message":"safety check failed"}}`)),
+		"既有 400 换号话术语义不得变化")
+}
