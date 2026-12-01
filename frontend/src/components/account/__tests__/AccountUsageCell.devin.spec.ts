@@ -589,7 +589,7 @@ describe('AccountUsageCell Devin 订阅式用量展示', () => {
     expect(bar(wrapper, weeklyLabel).attributes('data-remaining')).toBe('72')
   })
 
-  it('只在弹窗显示免费模型用量，点开才看（官方额度显示 0 的 swe-2-1）', async () => {
+  it('弹窗显示全部模型用量，收费模型保留 token/次数但不给折算金额', async () => {
     const { wrapper } = mountDevin({
       batchedUsage: {
         devin_usage: {
@@ -601,8 +601,9 @@ describe('AccountUsageCell Devin 订阅式用量展示', () => {
               priced_models: ['swe-2-1-medium'],
               unpriced_models: null,
               models: [
-                { model: 'swe-2-1-medium', requests: 1377, tokens: 125_430_000, usd: 1.36, priced: true },
-                { model: 'swe-2-1-high', requests: 41, tokens: 4_130_000, usd: 0.14, priced: true }
+                { model: 'swe-2-1-medium', requests: 1377, tokens: 125_430_000, usd: 1.36, priced: true, local_cost_applicable: true },
+                { model: 'gemini-4-argon-high', requests: 109, tokens: 22_500_000, usd: 0, priced: true, local_cost_applicable: false },
+                { model: 'swe-2-1-high', requests: 41, tokens: 4_130_000, usd: 0.14, priced: true, local_cost_applicable: true }
               ]
             },
             weekly: null
@@ -614,26 +615,30 @@ describe('AccountUsageCell Devin 订阅式用量展示', () => {
 
     expect(wrapper.find('[data-test="devin-daily-models"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="devin-weekly-models"]').exists()).toBe(false)
-    expect(wrapper.get('[data-test="devin-usage-detail-btn"]').text()).toContain('免费模型用量')
+    expect(wrapper.get('[data-test="devin-usage-detail-btn"]').text()).toContain('用量详情')
     expect(wrapper.find('.devin-detail-dialog').exists()).toBe(false)
 
     await wrapper.get('[data-test="devin-usage-detail-btn"]').trigger('click')
     await flushPromises()
 
     const dialog = wrapper.get('.devin-detail-dialog')
-    expect(dialog.text()).toContain('不消耗 Devin 官方额度')
-    expect(dialog.text()).toContain('不占用上面的额度进度条')
+    expect(dialog.text()).toContain('表格列出全部模型的用量')
+    expect(dialog.text()).toContain('这里不重复算钱')
     const rows = dialog.findAll('tbody tr')
-    expect(rows).toHaveLength(2)
-    // 按 token 倒序：medium > high
+    expect(rows).toHaveLength(3)
+    // 按 token 倒序：medium > gemini > high
     expect(rows[0].text()).toContain('swe-2-1-medium')
     expect(rows[0].text()).toContain('125.43M')
     expect(rows[0].text()).toMatch(/1,?377/)
     expect(rows[0].text()).toContain('$1.3600')
-    expect(rows[1].text()).toContain('swe-2-1-high')
-    expect(rows[1].text()).toContain('4.13M')
+    expect(rows[1].text()).toContain('gemini-4-argon-high')
+    expect(rows[1].text()).toContain('22.50M')
+    expect(rows[1].text()).toContain('109')
+    expect(rows[1].text()).toContain('—')
+    expect(rows[2].text()).toContain('swe-2-1-high')
+    expect(rows[2].text()).toContain('4.13M')
     expect(dialog.text()).toContain('公开价折算 ≈ $1.5000')
-    expect(dialog.attributes('data-title')).toContain('免费模型用量')
+    expect(dialog.attributes('data-title')).toContain('用量详情')
   })
 
   it('没有免费模型明细时不显示按钮', async () => {

@@ -61,21 +61,24 @@ var devinQuotaExemptModels = map[string]struct{}{
 // 用于回答"这个模型分流了多少"——比如伪装成 deepseek 的 swe-2-1 系列。
 // Tokens 是四类 token 之和（input + output + cache creation + cache read）；
 // Priced=false 表示该模型不在官方单价快照里，USD 恒为 0（不猜价格）。
+// LocalCostApplicable=false 表示该模型官方进度条已经覆盖，本站不折算金额；
+// 它的 Tokens/Requests 仍然保留，用量照常可见。
 type DevinLocalCostModel struct {
-	Model    string  `json:"model"`
-	Requests int64   `json:"requests"`
-	Tokens   int64   `json:"tokens"`
-	USD      float64 `json:"usd"`
-	Priced   bool    `json:"priced"`
+	Model               string  `json:"model"`
+	Requests            int64   `json:"requests"`
+	Tokens              int64   `json:"tokens"`
+	USD                 float64 `json:"usd"`
+	Priced              bool    `json:"priced"`
+	LocalCostApplicable bool    `json:"local_cost_applicable"`
 }
 
 // DevinLocalCost 是单个窗口内我们网关按官方单价 × 本网关 token 折算出的用量费用。
 type DevinLocalCost struct {
-	WindowStart    time.Time            `json:"window_start"`
-	WindowEnd      time.Time            `json:"window_end"`
-	USD            float64              `json:"usd"`
-	PricedModels   []string             `json:"priced_models"`
-	UnpricedModels []string             `json:"unpriced_models"`
+	WindowStart    time.Time             `json:"window_start"`
+	WindowEnd      time.Time             `json:"window_end"`
+	USD            float64               `json:"usd"`
+	PricedModels   []string              `json:"priced_models"`
+	UnpricedModels []string              `json:"unpriced_models"`
 	Models         []DevinLocalCostModel `json:"models"`
 }
 
@@ -121,6 +124,34 @@ func devinLocalCostForStats(stats []usagestats.ModelStat, priceLookup func(strin
 	return result
 }
 
+// applyDevinQuotaExemptOnly 把"本站折算"限定在官方显示 0 的免费模型。
+// 注意：明细对所有模型保留（Requests/Tokens 照常输出），只把金额和折算标记收口——
+// 免费模型算钱，付费模型金额清零并标记不参与本站折算，避免两笔账混在一起。
+// 是否折算的唯一判据是 devinQuotaExemptModels，官方新增免费模型只改那一处。
+func applyDevinQuotaExemptOnly(result *DevinLocalCost) {
+	if result == nil {
+		return
+	}
+	result.USD = 0
+	result.PricedModels = nil
+	result.UnpricedModels = nil
+	for i := range result.Models {
+		m := &result.Models[i]
+		_, exempt := devinQuotaExemptModels[m.Model]
+		m.LocalCostApplicable = exempt && m.Priced
+		if !exempt {
+			m.USD = 0
+			continue
+		}
+		result.USD += m.USD
+		if m.Priced {
+			result.PricedModels = append(result.PricedModels, m.Model)
+		} else {
+			result.UnpricedModels = append(result.UnpricedModels, m.Model)
+		}
+	}
+}
+
 // upstreamModelStatsProvider 是按 upstream_model 维度聚合用量的窄接口。
 // UsageLogRepository 本身未暴露 GetModelStatsWithFiltersBySource，因此这里对
 // 具体仓库实现做类型断言；断言失败即失败关闭，绝不回落到 requested 口径。
@@ -141,14 +172,9 @@ func (s *AccountUsageService) devinLocalCostForWindow(
 	}
 	// stats 中的 Model 已是日志的 upstream_model，直接查表计价即可；
 	// 不得再经 account.GetMappedModel 映射，否则会按 requested 名算错价。
-	// 只折算官方显示 0 的免费模型：付费模型消耗已由官方进度条呈现，不必重复算账。
-	freeStats := make([]usagestats.ModelStat, 0, len(stats))
-	for _, st := range stats {
-		if _, ok := devinQuotaExemptModels[st.Model]; ok {
-			freeStats = append(freeStats, st)
-		}
-	}
-	result := devinLocalCostForStats(freeStats, devinLocalPrices.lookup)
+	// 所有模型都参与明细统计（用量可见），但只有官方显示 0 的免费模型才折算金额。
+	result := devinLocalCostForStats(stats, devinLocalPrices.lookup)
+	applyDevinQuotaExemptOnly(result)
 	result.WindowStart = windowStart
 	result.WindowEnd = windowEnd
 	return result, nil
