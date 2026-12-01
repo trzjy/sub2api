@@ -1513,12 +1513,18 @@ func (s *CNQuotaLifecycleService) runHTTP403RecoveryProbe(ctx context.Context, a
 
 // runCompletionPing 完成级轻请求（TH 确认探针 probeTokenHarborExhaustion 的既有请求
 // 形状，F3 恢复探针与 402 冻结到期探针共用）：经 httpUpstream.DoWithTLS +
-// resolveAccountProxyURL 对账号 openai-format 基址（Kira 走其 base_url，过
-// cnValidateProbeURL 出站校验）发 chat/completions + max_tokens=1 ping，派生响应类别
-// 与状态码/响应体（仍 403 时需从响应体解析 paused until）。传输错误统一归类为瞬时重探。
+// resolveAccountProxyURL 对上游发最简 ping，派生响应类别与状态码/响应体（仍 403 时需从
+// 响应体解析 paused until）。传输错误统一归类为瞬时重探。
+// 协议分派：Anthropic api_key/upstream 账号走自身 base/凭据 + /v1/messages（见
+// runAnthropicCompletionPing）；其他账号的 OpenAI 分支请求形状逐字保持既有行为。
 func (s *CNQuotaLifecycleService) runCompletionPing(ctx context.Context, account *Account) f3ProbeResult {
 	if s.httpUpstream == nil || s.cfg == nil {
 		return f3ProbeResult{Class: f3ProbeTransient, Err: errF3NoProbeTransport}
+	}
+	// Anthropic 账号的 api_key / base_url 在 OpenAI 格式 helper 下恒为空或被刻意改写，
+	// 必须按协议分派并复用共享 builder；其余账号保持下方 OpenAI 分支逐字不变。
+	if isAnthropicProbeTarget(account) && isAPIKeyOrUpstream(account) {
+		return s.runAnthropicCompletionPing(ctx, account)
 	}
 	apiKey := strings.TrimSpace(account.GetOpenAIProtocolAPIKey())
 	if apiKey == "" {
@@ -1551,6 +1557,46 @@ func (s *CNQuotaLifecycleService) runCompletionPing(ctx context.Context, account
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+apiKey)
+	account.ApplyHeaderOverrides(req.Header)
+
+	proxyURL := s.resolveAccountProxyURL(account)
+	callCtx, cancel := context.WithTimeout(ctx, probeRequestHardTimeout)
+	defer cancel()
+	resp, err := s.httpUpstream.DoWithTLS(req.WithContext(callCtx), proxyURL, account.ID, account.Concurrency, nil)
+	if err != nil {
+		return f3ProbeResult{Class: f3ProbeTransient, Err: err}
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	return f3ProbeResult{Class: classifyF3ProbeStatus(resp.StatusCode), Status: resp.StatusCode, Body: raw}
+}
+
+// runAnthropicCompletionPing 是 F3 恢复探针的 Anthropic 分支：复用
+// buildAnthropicMessagesSpecWithModel（/v1/messages 请求构造事实源，覆盖账号自身
+// base_url / api_key / anthropic-version / x-api-key / 版本感知路径），不在探针里重造
+// 协议逻辑。与 OpenAI 分支共用 httpUpstream.DoWithTLS + resolveAccountProxyURL 出口
+// （代理/TLS 口径一致）；构造失败按 f3ProbeTransient 归类，保持失败关闭语义。
+func (s *CNQuotaLifecycleService) runAnthropicCompletionPing(ctx context.Context, account *Account) f3ProbeResult {
+	modelKey := cnQuotaLifecycleProbeModel(account)
+	if modelKey == "" {
+		return f3ProbeResult{Class: f3ProbeTransient, Err: errors.New("f3 recovery probe: no probe model")}
+	}
+	spec, err := buildAnthropicMessagesSpecWithModel(account, modelKey)
+	if err != nil {
+		return f3ProbeResult{Class: f3ProbeTransient, Err: err}
+	}
+	normalized, err := cnValidateProbeURL(s.cfg, spec.url)
+	if err != nil {
+		return f3ProbeResult{Class: f3ProbeTransient, Err: fmt.Errorf("f3 recovery probe validate url: %w", err)}
+	}
+	req, err := http.NewRequestWithContext(ctx, spec.method, normalized, strings.NewReader(string(spec.body)))
+	if err != nil {
+		return f3ProbeResult{Class: f3ProbeTransient, Err: err}
+	}
+	for k, v := range spec.headers {
+		req.Header.Set(k, v)
+	}
+	req.Header.Set("Content-Type", "application/json")
 	account.ApplyHeaderOverrides(req.Header)
 
 	proxyURL := s.resolveAccountProxyURL(account)

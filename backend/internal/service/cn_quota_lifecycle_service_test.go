@@ -1799,6 +1799,8 @@ type quotaCaptureUpstream struct {
 	body       string
 	err        error
 	lastPath   string
+	lastURL    string
+	lastHeader http.Header
 	lastBody   string
 	lastAuth   string
 	doCalls    int
@@ -1824,6 +1826,8 @@ func (u *quotaCaptureUpstream) serve(req *http.Request) (*http.Response, error) 
 		return nil, u.err
 	}
 	u.lastPath = req.URL.Path
+	u.lastURL = req.URL.String()
+	u.lastHeader = req.Header.Clone()
 	u.lastAuth = req.Header.Get("Authorization")
 	if req.Body != nil {
 		raw, _ := io.ReadAll(req.Body)
@@ -3527,4 +3531,77 @@ func TestKira402FreezeImmediateDueUsesLatestPersistedBalance(t *testing.T) {
 	_, parked := repo.parkedUntil(208)
 	require.True(t, parked, "交错顺序下账号必须被冻结")
 	require.Equal(t, 0, repo.clearCalls)
+}
+
+// ---------- F3 恢复探针协议分派（412 / 1006 anthropic 兼容回归） ----------
+
+// TestF3CompletionPingProtocolDispatch 覆盖恢复探针的两条协议分支：Anthropic api_key
+// 账号必须用自身 base_url / 自身 api_key、/v1/messages 路径与 anthropic 认证头；OpenAI
+// 账号的既有请求形状（基址 / Bearer / chat/completions / max_tokens=1）逐字不变。
+func TestF3CompletionPingProtocolDispatch(t *testing.T) {
+	t.Run("anthropic api_key uses own base and key with messages endpoint", func(t *testing.T) {
+		acc := &Account{
+			ID: 412, Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Status: StatusActive,
+			Credentials: map[string]any{
+				"api_key":       "sk-anthropic-f3-test",
+				"base_url":      "https://api.fullcupai.example",
+				"model_mapping": map[string]any{"claude-x": "claude-upstream-x"},
+			},
+		}
+		upstream := &quotaCaptureUpstream{statusCode: http.StatusOK, body: `{"id":"msg_1"}`}
+		svc := NewCNQuotaLifecycleService(newQuotaLifecycleFakeRepo(acc), upstream, &config.Config{}, &fakeQuotaAlertStore{})
+
+		res := svc.runCompletionPing(context.Background(), acc)
+
+		require.Equal(t, f3ProbeRecovered2xx, res.Class)
+		require.Equal(t, 1, upstream.tlsCalls, "anthropic 分支必须经同一 DoWithTLS 出口发出一次请求")
+		require.Equal(t, "https://api.fullcupai.example/v1/messages?beta=true", upstream.lastURL,
+			"必须使用账号自身 base_url 与版本感知 /v1/messages 路径")
+		require.Equal(t, "sk-anthropic-f3-test", upstream.lastHeader.Get("x-api-key"),
+			"必须使用账号自身 api_key 而非 OpenAI 协议 key")
+		require.Equal(t, "2023-06-01", upstream.lastHeader.Get("anthropic-version"))
+		require.Empty(t, upstream.lastHeader.Get("Authorization"), "anthropic 分支不应发 OpenAI Bearer 头")
+		var body map[string]any
+		require.NoError(t, json.Unmarshal([]byte(upstream.lastBody), &body))
+		require.Equal(t, "claude-upstream-x", body["model"], "model 取 cnQuotaLifecycleProbeModel 同口径")
+		require.Equal(t, float64(16), body["max_tokens"])
+		require.Equal(t, true, body["stream"])
+	})
+
+	t.Run("openai branch unchanged", func(t *testing.T) {
+		acc := kiraAccountWithProbeModel(1006)
+		upstream := &quotaCaptureUpstream{statusCode: http.StatusOK, body: "{}"}
+		svc := NewCNQuotaLifecycleService(newQuotaLifecycleFakeRepo(acc), upstream, &config.Config{}, &fakeQuotaAlertStore{})
+
+		res := svc.runCompletionPing(context.Background(), acc)
+
+		require.Equal(t, f3ProbeRecovered2xx, res.Class)
+		require.Equal(t, 1, upstream.tlsCalls)
+		require.Equal(t, "https://kiraai.vn/api/v1/chat/completions", upstream.lastURL)
+		require.Equal(t, "Bearer kira-test", upstream.lastHeader.Get("Authorization"))
+		require.Empty(t, upstream.lastHeader.Get("x-api-key"))
+		var body map[string]any
+		require.NoError(t, json.Unmarshal([]byte(upstream.lastBody), &body))
+		require.Equal(t, float64(1), body["max_tokens"])
+		require.Equal(t, "raw-kira-model", body["model"])
+	})
+
+	t.Run("anthropic builder failure stays transient without request", func(t *testing.T) {
+		acc := &Account{
+			ID: 1006, Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Status: StatusActive,
+			Credentials: map[string]any{
+				"base_url":      "https://sub.sixoner.example",
+				"model_mapping": map[string]any{"claude-x": "claude-upstream-x"},
+			},
+		}
+		upstream := &quotaCaptureUpstream{statusCode: http.StatusOK, body: "{}"}
+		svc := NewCNQuotaLifecycleService(newQuotaLifecycleFakeRepo(acc), upstream, &config.Config{}, &fakeQuotaAlertStore{})
+
+		res := svc.runCompletionPing(context.Background(), acc)
+
+		require.Equal(t, f3ProbeTransient, res.Class)
+		require.Error(t, res.Err)
+		require.Contains(t, res.Err.Error(), "api key")
+		require.Equal(t, 0, upstream.tlsCalls, "构造失败不得发请求")
+	})
 }
