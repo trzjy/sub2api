@@ -245,7 +245,7 @@ func (s *SubscriptionService) assignOrExtendSubscription(ctx context.Context, in
 
 	// 已有订阅，执行续期（在事务中完成所有更新）
 	if existingSub != nil {
-		if err := s.updateExistingSubscriptionTerm(ctx, existingSub.ID, validityDays, input.Notes, false); err != nil {
+		if err := s.updateExistingSubscriptionTerm(ctx, existingSub.ID, validityDays, input.Notes, group, false); err != nil {
 			return nil, false, err
 		}
 
@@ -292,6 +292,7 @@ func (s *SubscriptionService) updateExistingSubscriptionTerm(
 	subscriptionID int64,
 	validityDays int,
 	notes string,
+	group *Group,
 	assignmentSemantics bool,
 ) error {
 	return s.withSubscriptionUpdateTx(ctx, func(txCtx context.Context) error {
@@ -336,9 +337,12 @@ func (s *SubscriptionService) updateExistingSubscriptionTerm(
 			return fmt.Errorf("extend subscription: %w", err)
 		}
 
-		// 续订未过期订阅时立即重置日/周/月额度
-		if err := s.userSubRepo.ResetUsageWindows(txCtx, existingSub.ID, true, true, true, timezone.StartOfDay(now), now); err != nil {
-			return fmt.Errorf("reset subscription quota on renewal: %w", err)
+		// 续订未过期订阅时，仅当非天卡且月限额耗尽才重置日/周/月额度
+		if !existingSub.HasOneTimeDailyQuota() && group.HasMonthlyLimit() &&
+			existingSub.MonthlyUsageUSD >= *group.MonthlyLimitUSD-0.01 {
+			if err := s.userSubRepo.ResetUsageWindows(txCtx, existingSub.ID, true, true, true, timezone.StartOfDay(now), now); err != nil {
+				return fmt.Errorf("reset subscription quota on renewal: %w", err)
+			}
 		}
 
 		// 如果订阅被暂停，恢复为 active 状态
@@ -532,7 +536,7 @@ func (s *SubscriptionService) assignSubscriptionWithReuse(ctx context.Context, i
 		if sub.Status == SubscriptionStatusExpired ||
 			(sub.Status != SubscriptionStatusSuspended && !sub.ExpiresAt.After(now)) {
 			validityDays := normalizeAssignValidityDays(input.ValidityDays)
-			if err := s.updateExistingSubscriptionTerm(ctx, sub.ID, validityDays, input.Notes, true); err != nil {
+			if err := s.updateExistingSubscriptionTerm(ctx, sub.ID, validityDays, input.Notes, group, true); err != nil {
 				return nil, false, err
 			}
 			s.maybeInvalidateAssignmentCaches(input.UserID, input.GroupID, false)

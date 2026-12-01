@@ -124,14 +124,10 @@ func TestAssignOrExtendSubscriptionUsesLockedCurrentRow(t *testing.T) {
 	require.Equal(t, lockedExpiry.AddDate(0, 0, 5), sub.ExpiresAt)
 	require.Equal(t, SubscriptionStatusActive, sub.Status)
 	require.Equal(t, "current\nrenewed", sub.Notes)
-	require.Equal(t, timezone.StartOfDay(now), *sub.DailyWindowStart)
-	require.Equal(t, float64(0), sub.DailyUsageUSD)
-	require.Equal(t, 1, repo.resetCalls)
-	require.True(t, repo.resetDaily)
-	require.True(t, repo.resetWeekly)
-	require.True(t, repo.resetMonthly)
-	require.Equal(t, timezone.StartOfDay(now), repo.resetDailyStart)
-	require.Equal(t, now, repo.resetPeriodicStart)
+	// 分组未配月限额，续订不应重置额度：额度与窗口锚点原样保留
+	require.Equal(t, windowStart, *sub.DailyWindowStart)
+	require.Equal(t, float64(4), sub.DailyUsageUSD)
+	require.Equal(t, 0, repo.resetCalls)
 }
 
 func TestAssignOrExtendSubscriptionRenewalResetsUsageWindows(t *testing.T) {
@@ -147,7 +143,8 @@ func TestAssignOrExtendSubscriptionRenewalResetsUsageWindows(t *testing.T) {
 		DailyUsageUSD: 12.5, WeeklyUsageUSD: 80, MonthlyUsageUSD: 300,
 	}
 	repo := &lockingRenewalRepo{stale: current, current: current}
-	svc := NewSubscriptionService(&subscriptionGroupRepoStub{group: &Group{ID: 71, SubscriptionType: SubscriptionTypeSubscription}}, repo, nil, nil, nil)
+	// 非天卡 + 已配月限额 + 月已用达到限额：应重置三个额度
+	svc := NewSubscriptionService(&subscriptionGroupRepoStub{group: &Group{ID: 71, SubscriptionType: SubscriptionTypeSubscription, MonthlyLimitUSD: ptrFloat64(300)}}, repo, nil, nil, nil)
 	svc.now = func() time.Time { return now }
 
 	sub, extended, err := svc.AssignOrExtendSubscription(context.Background(), &AssignSubscriptionInput{
@@ -189,11 +186,118 @@ func TestAssignOrExtendSubscriptionSerializedRenewalsAccumulateDays(t *testing.T
 	require.NoError(t, err)
 
 	require.Equal(t, 2, repo.lockReads)
-	require.Equal(t, 2, repo.resetCalls)
+	// 分组未配月限额，两次续订只累加时长，额度原样保留
+	require.Equal(t, 0, repo.resetCalls)
 	require.Equal(t, initialExpiry.AddDate(0, 0, 14), second.ExpiresAt)
-	require.Equal(t, float64(0), second.DailyUsageUSD)
-	require.Equal(t, float64(0), second.WeeklyUsageUSD)
-	require.Equal(t, float64(0), second.MonthlyUsageUSD)
+	require.Equal(t, float64(3), second.DailyUsageUSD)
+	require.Equal(t, float64(7), second.WeeklyUsageUSD)
+	require.Equal(t, float64(11), second.MonthlyUsageUSD)
+}
+
+func TestAssignOrExtendSubscriptionRenewalResetsAtTinyMonthlyRemainder(t *testing.T) {
+	now := time.Date(2026, 8, 2, 12, 30, 0, 0, time.UTC)
+	startsAt := now.AddDate(0, 0, -10)
+	initialExpiry := now.AddDate(0, 0, 5)
+	oldDailyStart := now.Add(-48 * time.Hour)
+	oldPeriodicStart := now.AddDate(0, 0, -3)
+	current := UserSubscription{
+		ID: 53, UserID: 63, GroupID: 73, StartsAt: startsAt, ExpiresAt: initialExpiry,
+		Status: SubscriptionStatusActive,
+		DailyWindowStart: &oldDailyStart, WeeklyWindowStart: &oldPeriodicStart, MonthlyWindowStart: &oldPeriodicStart,
+		DailyUsageUSD: 5, WeeklyUsageUSD: 60, MonthlyUsageUSD: 99.995,
+	}
+	repo := &lockingRenewalRepo{stale: current, current: current}
+	// 月剩余 0.005 <= 0.01：按耗尽处理，应重置
+	svc := NewSubscriptionService(&subscriptionGroupRepoStub{group: &Group{ID: 73, SubscriptionType: SubscriptionTypeSubscription, MonthlyLimitUSD: ptrFloat64(100)}}, repo, nil, nil, nil)
+	svc.now = func() time.Time { return now }
+
+	sub, extended, err := svc.AssignOrExtendSubscription(context.Background(), &AssignSubscriptionInput{
+		UserID: 63, GroupID: 73, ValidityDays: 6,
+	})
+
+	require.NoError(t, err)
+	require.True(t, extended)
+	require.Equal(t, 1, repo.resetCalls)
+	require.True(t, repo.resetDaily)
+	require.True(t, repo.resetWeekly)
+	require.True(t, repo.resetMonthly)
+	require.Equal(t, float64(0), sub.DailyUsageUSD)
+	require.Equal(t, float64(0), sub.WeeklyUsageUSD)
+	require.Equal(t, float64(0), sub.MonthlyUsageUSD)
+	require.Equal(t, timezone.StartOfDay(now), *sub.DailyWindowStart)
+	require.Equal(t, now, *sub.WeeklyWindowStart)
+	require.Equal(t, now, *sub.MonthlyWindowStart)
+	require.Equal(t, timezone.StartOfDay(now), repo.resetDailyStart)
+	require.Equal(t, now, repo.resetPeriodicStart)
+	require.Equal(t, initialExpiry.AddDate(0, 0, 6), sub.ExpiresAt)
+	require.Equal(t, startsAt, sub.StartsAt)
+}
+
+func TestAssignOrExtendSubscriptionRenewalKeepsQuotaWhenMonthlyRemains(t *testing.T) {
+	now := time.Date(2026, 8, 2, 12, 30, 0, 0, time.UTC)
+	startsAt := now.AddDate(0, 0, -10)
+	initialExpiry := now.AddDate(0, 0, 5)
+	oldDailyStart := now.Add(-48 * time.Hour)
+	oldPeriodicStart := now.AddDate(0, 0, -3)
+	current := UserSubscription{
+		ID: 54, UserID: 64, GroupID: 74, StartsAt: startsAt, ExpiresAt: initialExpiry,
+		Status: SubscriptionStatusActive,
+		DailyWindowStart: &oldDailyStart, WeeklyWindowStart: &oldPeriodicStart, MonthlyWindowStart: &oldPeriodicStart,
+		DailyUsageUSD: 5, WeeklyUsageUSD: 60, MonthlyUsageUSD: 99,
+	}
+	repo := &lockingRenewalRepo{stale: current, current: current}
+	// 月剩余 1 > 0.01：只加时长，额度原样保留
+	svc := NewSubscriptionService(&subscriptionGroupRepoStub{group: &Group{ID: 74, SubscriptionType: SubscriptionTypeSubscription, MonthlyLimitUSD: ptrFloat64(100)}}, repo, nil, nil, nil)
+	svc.now = func() time.Time { return now }
+
+	sub, extended, err := svc.AssignOrExtendSubscription(context.Background(), &AssignSubscriptionInput{
+		UserID: 64, GroupID: 74, ValidityDays: 6,
+	})
+
+	require.NoError(t, err)
+	require.True(t, extended)
+	require.Equal(t, 0, repo.resetCalls)
+	require.Equal(t, float64(5), sub.DailyUsageUSD)
+	require.Equal(t, float64(60), sub.WeeklyUsageUSD)
+	require.Equal(t, float64(99), sub.MonthlyUsageUSD)
+	require.Equal(t, oldDailyStart, *sub.DailyWindowStart)
+	require.Equal(t, oldPeriodicStart, *sub.WeeklyWindowStart)
+	require.Equal(t, oldPeriodicStart, *sub.MonthlyWindowStart)
+	require.Equal(t, initialExpiry.AddDate(0, 0, 6), sub.ExpiresAt)
+	require.Equal(t, startsAt, sub.StartsAt)
+}
+
+func TestAssignOrExtendSubscriptionRenewalDailyCardKeepsQuotaWhenMonthlyExhausted(t *testing.T) {
+	now := time.Date(2026, 8, 2, 12, 30, 0, 0, time.UTC)
+	startsAt := now
+	initialExpiry := now.Add(24 * time.Hour) // 有效期 1 天，属于天卡
+	oldDailyStart := now.Add(-48 * time.Hour)
+	oldPeriodicStart := now.AddDate(0, 0, -3)
+	current := UserSubscription{
+		ID: 55, UserID: 65, GroupID: 75, StartsAt: startsAt, ExpiresAt: initialExpiry,
+		Status: SubscriptionStatusActive,
+		DailyWindowStart: &oldDailyStart, WeeklyWindowStart: &oldPeriodicStart, MonthlyWindowStart: &oldPeriodicStart,
+		DailyUsageUSD: 5, WeeklyUsageUSD: 60, MonthlyUsageUSD: 100,
+	}
+	require.True(t, current.HasOneTimeDailyQuota())
+	repo := &lockingRenewalRepo{stale: current, current: current}
+	// 天卡即使月限额耗尽也不走本次重置逻辑：仍只加时长、不清额度
+	svc := NewSubscriptionService(&subscriptionGroupRepoStub{group: &Group{ID: 75, SubscriptionType: SubscriptionTypeSubscription, MonthlyLimitUSD: ptrFloat64(100)}}, repo, nil, nil, nil)
+	svc.now = func() time.Time { return now }
+
+	sub, extended, err := svc.AssignOrExtendSubscription(context.Background(), &AssignSubscriptionInput{
+		UserID: 65, GroupID: 75, ValidityDays: 1,
+	})
+
+	require.NoError(t, err)
+	require.True(t, extended)
+	require.Equal(t, 0, repo.resetCalls)
+	require.Equal(t, float64(5), sub.DailyUsageUSD)
+	require.Equal(t, float64(60), sub.WeeklyUsageUSD)
+	require.Equal(t, float64(100), sub.MonthlyUsageUSD)
+	require.Equal(t, oldDailyStart, *sub.DailyWindowStart)
+	require.Equal(t, initialExpiry.AddDate(0, 0, 1), sub.ExpiresAt)
+	require.Equal(t, startsAt, sub.StartsAt)
 }
 
 func TestExtendSubscriptionUsesLockedCurrentRow(t *testing.T) {
