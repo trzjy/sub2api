@@ -589,7 +589,7 @@ describe('AccountUsageCell Devin 订阅式用量展示', () => {
     expect(bar(wrapper, weeklyLabel).attributes('data-remaining')).toBe('72')
   })
 
-  it('弹窗显示全部模型用量，收费模型保留 token/次数但不给折算金额', async () => {
+  it('弹窗给全部模型显示估算金额，收费模型标注「估」', async () => {
     const { wrapper } = mountDevin({
       batchedUsage: {
         devin_usage: {
@@ -597,13 +597,13 @@ describe('AccountUsageCell Devin 订阅式用量展示', () => {
             daily: {
               window_start: '2026-11-30T00:00:00Z',
               window_end: '2026-12-01T00:00:00Z',
-              usd: 1.5,
-              priced_models: ['swe-2-1-medium'],
+              usd: 51.5,
+              priced_models: ['swe-2-1-medium', 'gemini-4-argon-high', 'swe-2-1-high'],
               unpriced_models: null,
               models: [
-                { model: 'swe-2-1-medium', requests: 1377, tokens: 125_430_000, usd: 1.36, priced: true, local_cost_applicable: true },
-                { model: 'gemini-4-argon-high', requests: 109, tokens: 22_500_000, usd: 0, priced: true, local_cost_applicable: false },
-                { model: 'swe-2-1-high', requests: 41, tokens: 4_130_000, usd: 0.14, priced: true, local_cost_applicable: true }
+                { model: 'swe-2-1-medium', requests: 1377, tokens: 125_430_000, usd: 1.36, priced: true, local_cost_applicable: true, quota_exempt: true },
+                { model: 'gemini-4-argon-high', requests: 109, tokens: 22_500_000, usd: 50, priced: true, local_cost_applicable: true, quota_exempt: false },
+                { model: 'swe-2-1-high', requests: 41, tokens: 4_130_000, usd: 0.14, priced: true, local_cost_applicable: true, quota_exempt: true }
               ]
             },
             weekly: null
@@ -622,8 +622,8 @@ describe('AccountUsageCell Devin 订阅式用量展示', () => {
     await flushPromises()
 
     const dialog = wrapper.get('.devin-detail-dialog')
-    expect(dialog.text()).toContain('表格列出全部模型的用量')
-    expect(dialog.text()).toContain('这里不重复算钱')
+    expect(dialog.text()).toContain('表格列出全部模型的用量和金额')
+    expect(dialog.text()).toContain('不是官方账单')
     const rows = dialog.findAll('tbody tr')
     expect(rows).toHaveLength(3)
     // 按 token 倒序：medium > gemini > high
@@ -631,13 +631,16 @@ describe('AccountUsageCell Devin 订阅式用量展示', () => {
     expect(rows[0].text()).toContain('125.43M')
     expect(rows[0].text()).toMatch(/1,?377/)
     expect(rows[0].text()).toContain('$1.3600')
+    expect(rows[0].text()).not.toContain('估')
     expect(rows[1].text()).toContain('gemini-4-argon-high')
     expect(rows[1].text()).toContain('22.50M')
     expect(rows[1].text()).toContain('109')
-    expect(rows[1].text()).toContain('—')
+    expect(rows[1].text()).toContain('$50.0000')
+    // 收费模型的金额是估算值，要带「估」标记，不能冒充官方账单。
+    expect(rows[1].text()).toContain('估')
     expect(rows[2].text()).toContain('swe-2-1-high')
     expect(rows[2].text()).toContain('4.13M')
-    expect(dialog.text()).toContain('公开价折算 ≈ $1.5000')
+    expect(dialog.text()).toContain('公开价估算 ≈ $51.5000')
     expect(dialog.attributes('data-title')).toContain('用量详情')
   })
 

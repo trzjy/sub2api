@@ -219,16 +219,16 @@ func TestDevinLocalCostUsesUpstreamModel(t *testing.T) {
 	require.InDelta(t, float64(7*24*time.Hour), float64(lc.Weekly.WindowEnd.Sub(lc.Weekly.WindowStart)), float64(time.Minute))
 }
 
-// TestDevinLocalCostOnlyQuotaExemptModels 验证只折算官方显示 0 的免费模型：
-// 所有模型的用量（token/次数）都必须留在明细里，付费模型只是不折算金额；
-// 绝不能因为"不算钱"就把收费模型的用量从详情里抹掉。
-func TestDevinLocalCostOnlyQuotaExemptModels(t *testing.T) {
+// TestDevinLocalCostEstimatesAllModels 验证金额覆盖全部有价模型：
+// 收费模型（官方进度条已计）也按公开价估出参考金额，免费模型标 QuotaExempt；
+// 用量明细（token/次数）对所有模型都保留，不因是否收费而删除。
+func TestDevinLocalCostEstimatesAllModels(t *testing.T) {
 	stub := &devinUpstreamStatsStub{
 		stats: []usagestats.ModelStat{
-			{Model: "gemini-4-argon-high", Requests: 109, InputTokens: 50_000_000, TotalTokens: 50_000_000},   // 付费，官方进度条已计
+			{Model: "gemini-4-argon-high", Requests: 109, InputTokens: 50_000_000, TotalTokens: 50_000_000},   // 收费，官方进度条已计
 			{Model: "swe-2-1-medium", Requests: 1377, InputTokens: 10_000_000, TotalTokens: 10_000_000},       // 免费，官方显示 0
 			{Model: "swe-2-1-high", Requests: 41, InputTokens: 1_000_000, TotalTokens: 1_000_000},             // 免费，官方显示 0
-			{Model: "claude-opus-5-5-high-fast", Requests: 8, InputTokens: 5_000_000, TotalTokens: 5_000_000}, // 付费，官方进度条已计
+			{Model: "claude-opus-5-5-high-fast", Requests: 8, InputTokens: 5_000_000, TotalTokens: 5_000_000}, // 收费，官方进度条已计
 		},
 	}
 	svc := &AccountUsageService{usageLogRepo: stub}
@@ -236,8 +236,8 @@ func TestDevinLocalCostOnlyQuotaExemptModels(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, lc)
 
-	require.Equal(t, []string{"swe-2-1-medium", "swe-2-1-high"}, lc.Daily.PricedModels)
-	require.Len(t, lc.Daily.Models, 4, "收费模型的用量也要留在明细里，不能因为不折算就删掉")
+	require.Len(t, lc.Daily.Models, 4, "收费模型的用量也要留在明细里，不能因为不算钱就删掉")
+	require.Len(t, lc.Daily.PricedModels, 4, "四个模型在快照里都有单价，都应估出金额")
 
 	byModel := make(map[string]DevinLocalCostModel, len(lc.Daily.Models))
 	for _, m := range lc.Daily.Models {
@@ -250,15 +250,24 @@ func TestDevinLocalCostOnlyQuotaExemptModels(t *testing.T) {
 		m := byModel[paid]
 		require.Equal(t, requests, m.Requests, "收费模型的请求次数必须可见")
 		require.Positive(t, m.Tokens, "收费模型的 token 必须可见")
-		require.False(t, m.LocalCostApplicable, "收费模型不参与本站折算")
-		require.Zero(t, m.USD, "收费模型金额必须清零")
+		require.True(t, m.LocalCostApplicable, "收费模型也要显示估算金额")
+		require.False(t, m.QuotaExempt, "收费模型官方额度已计，不能标成免费")
+		require.Positive(t, m.USD, "收费模型要按公开价估出金额")
 	}
 	for _, free := range []string{"swe-2-1-medium", "swe-2-1-high"} {
-		require.True(t, byModel[free].LocalCostApplicable)
+		m := byModel[free]
+		require.True(t, m.LocalCostApplicable)
+		require.True(t, m.QuotaExempt, "swe-2-1 官方显示 0，要标成免费模型")
+		require.Positive(t, m.USD)
 	}
 
-	// 10M×0.5/M + 1M×0.5/M = 5.5；付费模型一分不算。
-	require.InDelta(t, 5.5, lc.Daily.USD, 1e-9)
+	// 总额 = 所有明细金额之和（不重算、不漏算）。
+	var sum float64
+	for _, m := range lc.Daily.Models {
+		sum += m.USD
+	}
+	require.InDelta(t, sum, lc.Daily.USD, 1e-9)
+	require.Positive(t, lc.Daily.USD)
 	require.Empty(t, lc.Daily.UnpricedModels)
 }
 

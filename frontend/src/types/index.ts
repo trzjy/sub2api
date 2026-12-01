@@ -1791,6 +1791,7 @@ export interface AccountUsageInfo {
           usd?: number
           priced?: boolean
           local_cost_applicable?: boolean
+          quota_exempt?: boolean
         }> | null
       } | null
       weekly?: {
@@ -1806,6 +1807,7 @@ export interface AccountUsageInfo {
           usd?: number
           priced?: boolean
           local_cost_applicable?: boolean
+          quota_exempt?: boolean
         }> | null
       } | null
     } | null

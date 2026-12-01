@@ -49,8 +49,8 @@ func (t devinPriceTable) lookup(model string) (devinPrice, bool) {
 }
 
 // devinQuotaExemptModels 是官方 GetUserStatus 不计入额度（显示 0）的上游模型。
-// 这批模型的消耗不会体现在官方进度条里，本站才按公开价折算，补上这段"看不见的用量"。
-// 其他模型的消耗官方进度条已经呈现，本站不重复折算，避免两笔账混在一起。
+// 这批模型的消耗不会体现在官方进度条里；弹窗里用 QuotaExempt 标出来，
+// 让管理员知道这些用量是"官方看不见、我们补算的"。
 // 官方新增免费模型时只改这一处。
 var devinQuotaExemptModels = map[string]struct{}{
 	"swe-2-1-medium": {},
@@ -61,8 +61,10 @@ var devinQuotaExemptModels = map[string]struct{}{
 // 用于回答"这个模型分流了多少"——比如伪装成 deepseek 的 swe-2-1 系列。
 // Tokens 是四类 token 之和（input + output + cache creation + cache read）；
 // Priced=false 表示该模型不在官方单价快照里，USD 恒为 0（不猜价格）。
-// LocalCostApplicable=false 表示该模型官方进度条已经覆盖，本站不折算金额；
-// 它的 Tokens/Requests 仍然保留，用量照常可见。
+// LocalCostApplicable=true 表示有官方单价、能按 token × 公开价估出金额。
+// QuotaExempt=true 表示官方 GetUserStatus 不计这个模型的额度（显示 0），
+// 它的金额是我们补算的；QuotaExempt=false 的模型官方进度条已经计过，
+// 这里的金额只是按公开价估的参考值，不是官方账单。
 type DevinLocalCostModel struct {
 	Model               string  `json:"model"`
 	Requests            int64   `json:"requests"`
@@ -70,6 +72,7 @@ type DevinLocalCostModel struct {
 	USD                 float64 `json:"usd"`
 	Priced              bool    `json:"priced"`
 	LocalCostApplicable bool    `json:"local_cost_applicable"`
+	QuotaExempt         bool    `json:"quota_exempt"`
 }
 
 // DevinLocalCost 是单个窗口内我们网关按官方单价 × 本网关 token 折算出的用量费用。
@@ -124,11 +127,12 @@ func devinLocalCostForStats(stats []usagestats.ModelStat, priceLookup func(strin
 	return result
 }
 
-// applyDevinQuotaExemptOnly 把"本站折算"限定在官方显示 0 的免费模型。
-// 注意：明细对所有模型保留（Requests/Tokens 照常输出），只把金额和折算标记收口——
-// 免费模型算钱，付费模型金额清零并标记不参与本站折算，避免两笔账混在一起。
-// 是否折算的唯一判据是 devinQuotaExemptModels，官方新增免费模型只改那一处。
-func applyDevinQuotaExemptOnly(result *DevinLocalCost) {
+// applyDevinLocalCostEstimates 给全部有单价的模型补上"按公开价估算"的金额，
+// 并用 QuotaExempt 标出哪些模型官方额度根本没计量。
+// 金额是参考值，不是官方账单：官方只回总额百分比，不提供逐模型金额，
+// 逐模型金额只能本站按 token × 公开价估算。
+// 是否"官方显示 0"的唯一判据是 devinQuotaExemptModels，官方新增免费模型只改那一处。
+func applyDevinLocalCostEstimates(result *DevinLocalCost) {
 	if result == nil {
 		return
 	}
@@ -138,17 +142,16 @@ func applyDevinQuotaExemptOnly(result *DevinLocalCost) {
 	for i := range result.Models {
 		m := &result.Models[i]
 		_, exempt := devinQuotaExemptModels[m.Model]
-		m.LocalCostApplicable = exempt && m.Priced
-		if !exempt {
+		m.QuotaExempt = exempt
+		m.LocalCostApplicable = m.Priced
+		if !m.Priced {
+			// 快照里没有单价的模型不猜价格，金额留空。
 			m.USD = 0
+			result.UnpricedModels = append(result.UnpricedModels, m.Model)
 			continue
 		}
+		result.PricedModels = append(result.PricedModels, m.Model)
 		result.USD += m.USD
-		if m.Priced {
-			result.PricedModels = append(result.PricedModels, m.Model)
-		} else {
-			result.UnpricedModels = append(result.UnpricedModels, m.Model)
-		}
 	}
 }
 
@@ -172,9 +175,10 @@ func (s *AccountUsageService) devinLocalCostForWindow(
 	}
 	// stats 中的 Model 已是日志的 upstream_model，直接查表计价即可；
 	// 不得再经 account.GetMappedModel 映射，否则会按 requested 名算错价。
-	// 所有模型都参与明细统计（用量可见），但只有官方显示 0 的免费模型才折算金额。
+	// 所有模型都参与明细统计（用量可见），有官方单价的都按公开价估算金额；
+	// 官方是否计量由 QuotaExempt 标出，金额只是参考值，不是官方账单。
 	result := devinLocalCostForStats(stats, devinLocalPrices.lookup)
-	applyDevinQuotaExemptOnly(result)
+	applyDevinLocalCostEstimates(result)
 	result.WindowStart = windowStart
 	result.WindowEnd = windowEnd
 	return result, nil

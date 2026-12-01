@@ -588,7 +588,7 @@
         >
           <div class="space-y-5">
             <p class="text-xs text-gray-500 dark:text-gray-400">
-              表格列出全部模型的用量。只有官方显示 0 的模型有本站折算金额（公开价参考值）；其他模型的消耗已由上面的官方额度进度条呈现，这里不重复算钱。
+              表格列出全部模型的用量和金额。金额是按官方公开价 × 网关 token 估算的参考值，不是官方账单；官方只给日/周百分比，额度以进度条为准。
             </p>
             <section v-for="w in devinDetailWindows" :key="w.label">
               <h4 class="mb-2 text-sm font-semibold text-gray-800 dark:text-gray-100">
@@ -616,7 +616,15 @@
                       </td>
                       <td class="px-3 py-2">{{ (m.requests ?? 0).toLocaleString() }}</td>
                       <td class="px-3 py-2">
-                        {{ m.localCostApplicable ? `$${(m.usd ?? 0).toFixed(4)}` : '—' }}
+                        <template v-if="m.localCostApplicable">
+                          ${{ (m.usd ?? 0).toFixed(4) }}
+                          <span
+                            v-if="!m.quotaExempt"
+                            class="ml-0.5 text-[10px] text-gray-400"
+                            title="按公开价估算，官方额度已计入进度条"
+                          >估</span>
+                        </template>
+                        <span v-else>—</span>
                       </td>
                     </tr>
                   </tbody>
@@ -1759,8 +1767,9 @@ const devinWeeklyExhausted = computed(
 )
 
 // 用量明细：后端 devin_usage.local_cost.models 包含所有模型的 token/次数；
-// 只有官方显示 0 的免费模型带 local_cost_applicable=true 和按公开价折算的金额。
-// 付费模型的用量照常展示，金额留给官方额度进度条，这里不重复算账。
+// 有官方单价的模型都带按公开价估算的金额（local_cost_applicable=true）。
+// quota_exempt=true 表示官方显示 0、金额是本站补算的；否则官方进度条已经计过。
+// 金额是参考值，不是官方账单。
 // 只在「用量详情」弹窗里展示；某个窗口无有效 usd 时该窗口不出明细，不伪装成 0。
 function devinCostDisplay(cost: {
   window_start?: string
@@ -1775,6 +1784,7 @@ function devinCostDisplay(cost: {
     usd?: number
     priced?: boolean
     local_cost_applicable?: boolean
+    quota_exempt?: boolean
   }> | null
 } | null | undefined) {
   if (!cost || typeof cost.usd !== 'number' || !Number.isFinite(cost.usd)) return null
@@ -1782,7 +1792,7 @@ function devinCostDisplay(cost: {
   const hasUnpriced = unpriced.length > 0
   const windowStart = cost.window_start ?? ''
   const windowEnd = cost.window_end ?? ''
-  // per-model 明细：按 token 倒序。收费模型也在里面，只是没有本站折算金额。
+  // per-model 明细：按 token 倒序。有官方单价的模型都带估算金额。
   const models = [...(cost.models ?? [])]
     .filter((m) => Boolean(m.model))
     .sort((a, b) => (b.tokens ?? 0) - (a.tokens ?? 0))
@@ -1793,13 +1803,18 @@ function devinCostDisplay(cost: {
       usd: m.usd ?? 0,
       priced: m.priced ?? false,
       localCostApplicable: m.local_cost_applicable ?? false,
+      quotaExempt: m.quota_exempt ?? false,
       label: `${m.model} ${formatTokenCompact(m.tokens ?? 0)} · ${m.requests ?? 0}次`,
-      title: `${m.model}: ${(m.tokens ?? 0).toLocaleString()} token / ${m.requests ?? 0} 次${m.local_cost_applicable ? ` / ${(m.usd ?? 0).toFixed(4)} USD` : ' / 官方额度已计，本站不折算'}`
+      title: `${m.model}: ${(m.tokens ?? 0).toLocaleString()} token / ${m.requests ?? 0} 次${
+        m.local_cost_applicable
+          ? ` / 估算 ${(m.usd ?? 0).toFixed(4)} USD`
+          : ' / 无官方单价'
+      }${m.quota_exempt ? '（官方显示 0，本站补算）' : '（官方额度已计）'}`
     }))
   return {
-    text: `公开价折算 ≈ $${cost.usd.toFixed(4)}`,
+    text: `公开价估算 ≈ $${cost.usd.toFixed(4)}`,
     unpricedText: hasUnpriced ? `（无价: ${unpriced.join('、')}）` : '',
-    title: `官方显示 0 的免费模型，按公开价 × 本网关 token 折算（窗口：${windowStart} → ${windowEnd}）${hasUnpriced ? '；无价模型不计入' : ''}`,
+    title: `按官方公开价 × 本网关 token 估算的参考值，不是官方账单（窗口：${windowStart} → ${windowEnd}）${hasUnpriced ? '；无价模型不计入' : ''}`,
     models
   }
 }
