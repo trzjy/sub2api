@@ -3,6 +3,7 @@
 package service
 
 import (
+	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -68,11 +69,11 @@ func TestOpenAIUpstreamClientMessageChineseOnContextWindow(t *testing.T) {
 	// 非掩码账号：普通错误保留上游原文（既有行为）。
 	require.Equal(t,
 		"invalid model parameter",
-		openAIUpstreamClientMessage(nil, "invalid model parameter", []byte(`{"error":{"message":"invalid model parameter"}}`)),
+		openAIUpstreamClientMessage(http.StatusBadRequest, nil, "invalid model parameter", []byte(`{"error":{"message":"invalid model parameter"}}`)),
 	)
 
 	// 超限：必须换成固定中文文案。
-	got := openAIUpstreamClientMessage(nil, "", []byte(`{"code":11115,"msg":"prompt is too long: 100001 tokens > 100000 maximum"}`))
+	got := openAIUpstreamClientMessage(http.StatusBadRequest, nil, "", []byte(`{"code":11115,"msg":"prompt is too long: 100001 tokens > 100000 maximum"}`))
 	require.Equal(t, infraerrors.UpstreamContextWindowExceeded, got)
 	require.Contains(t, got, "请求内容太长")
 	// 防泄露：不得回显厂商、内部模型映射或 token 数字。
