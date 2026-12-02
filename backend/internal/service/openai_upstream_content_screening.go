@@ -24,6 +24,16 @@ import (
 //  2. 换号耗尽 → 用中文终态文案，绝不透传英文。
 const openAIContentScreeningClientMessage = "内容触发了上游安全审核，已被拒绝处理。请调整或缩短内容后重试。"
 
+// openAIContentScreeningClientStatus 是内容审核拒绝写给客户端的 HTTP 状态码。
+//
+// 2026-12-02 用户裁定：审核拒绝是「你自己的请求内容有问题」，不是网关故障。
+// 给 502 会让客户端 SDK 按「上游不可用」自动重放同一条注定被拒的请求，用户永远
+// 看不到该改什么；给 400 才能让它停下来，把中文说明直接摆到用户面前。
+//
+// 只对**识别出来**的审核拒绝生效。生产 7 天 3082 个 502 里只有 84 个属于这一类，
+// 其余（账号故障、上游超时、容量不足）必须保持原状态码，绝不能一把梭改。
+const openAIContentScreeningClientStatus = http.StatusBadRequest
+
 // OpenAIContentScreeningClientMessage 返回上游内容审核拒绝耗尽后的中文终态文案。
 func OpenAIContentScreeningClientMessage() string {
 	return openAIContentScreeningClientMessage

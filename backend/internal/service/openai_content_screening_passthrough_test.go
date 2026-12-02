@@ -62,6 +62,7 @@ func runCompatErrorResponse(t *testing.T, svc *OpenAIGatewayService, account *Ac
 }
 
 // TestContentScreeningChineseOnResponsesPath 锁原生 /v1/responses 出口。
+// 2026-12-02 裁定：识别为审核拒绝 → 400 invalid_request_error + 中文文案。
 func TestContentScreeningChineseOnResponsesPath(t *testing.T) {
 	repo := &c2QuotaCodesRepo{}
 	svc := &OpenAIGatewayService{accountRepo: repo}
@@ -69,8 +70,9 @@ func TestContentScreeningChineseOnResponsesPath(t *testing.T) {
 	rec, err := c2RunHandleErrorResponse(t, svc, screeningTestAccount(), http.StatusOK, devinContentPolicyBody)
 
 	require.Error(t, err)
-	require.Equal(t, http.StatusBadGateway, rec.Code, "状态码保持既有约定（只改文案不改状态码）")
+	require.Equal(t, http.StatusBadRequest, rec.Code, "审核拒绝是请求内容问题，必须回 400 而不是 502")
 	require.Contains(t, rec.Body.String(), OpenAIContentScreeningClientMessage())
+	require.Contains(t, rec.Body.String(), "invalid_request_error", "错误类型也要表达是请求问题")
 	require.NotContains(t, rec.Body.String(), "content policy", "英文原文不得漏给客户")
 	require.NotContains(t, rec.Body.String(), "上游请求失败", "不得再回通用故障话术")
 	require.Empty(t, repo.unschedCalls, "请求内容问题不得惩罚账号")
@@ -83,7 +85,7 @@ func TestContentScreeningChineseOnCompatPath(t *testing.T) {
 
 	rec := runCompatErrorResponse(t, svc, screeningTestAccount(), http.StatusOK, devinContentPolicyBody)
 
-	require.Equal(t, http.StatusBadGateway, rec.Code, "错误处理分支不得把 2xx 写给客户端")
+	require.Equal(t, http.StatusBadRequest, rec.Code, "不得把 2xx 写给客户端，也不得回 502")
 	require.Contains(t, rec.Body.String(), OpenAIContentScreeningClientMessage())
 	require.NotContains(t, rec.Body.String(), "content policy")
 }
@@ -100,17 +102,30 @@ func TestContentScreeningChineseOnCompatPath400(t *testing.T) {
 	require.NotContains(t, rec.Body.String(), "safety check failed")
 }
 
-// TestNonScreeningErrorNotRewritten 防误判：Devin 那 64 次的通用内部错误必须保持原样，
-// 不能被改写成「内容触发了安全审核」——否则客户会去改内容，而问题根本不在内容。
+// TestNonScreeningErrorNotRewritten 防误判，对应 2026-12-02 用户要求
+// 「不是所有 502 都是这个问题，要识别模型拒绝来改」：
+// 生产 7 天 3082 个 502 里只有 84 个是模型拒绝，其余绝不能被改成 400。
 func TestNonScreeningErrorNotRewritten(t *testing.T) {
 	svc := &OpenAIGatewayService{accountRepo: &c2QuotaCodesRepo{}}
 
+	// 1) Devin 那 64 次的通用内部错误：不得被说成内容审核，仍回 502。
 	body := `{"error":{"code":"permission_denied","message":"an internal error occurred"}}`
 	rec := runCompatErrorResponse(t, svc, screeningTestAccount(), http.StatusOK, body)
 
 	require.NotContains(t, rec.Body.String(), OpenAIContentScreeningClientMessage(),
 		"通用内部错误不得被说成内容审核拒绝")
-	require.Equal(t, http.StatusBadGateway, rec.Code)
+	require.Equal(t, http.StatusBadGateway, rec.Code, "非审核错误必须保持 502")
+
+	// 2) 上游 502 + 普通故障报文：状态码与文案都不得被改写。
+	generic := `{"error":{"message":"upstream connect timeout","type":"upstream_error"}}`
+	rec2 := runCompatErrorResponse(t, svc, screeningTestAccount(), http.StatusBadGateway, generic)
+	require.Equal(t, http.StatusBadGateway, rec2.Code, "普通上游故障不得被改成 400")
+	require.NotContains(t, rec2.Body.String(), OpenAIContentScreeningClientMessage())
+
+	// 3) 上游 500 + 通用报文：同理。
+	rec3 := runCompatErrorResponse(t, svc, screeningTestAccount(), http.StatusInternalServerError, `{"error":{"message":"internal server error"}}`)
+	require.Equal(t, http.StatusInternalServerError, rec3.Code, "5xx 不得被改成 400")
+	require.NotContains(t, rec3.Body.String(), OpenAIContentScreeningClientMessage())
 }
 
 // TestScreeningFailoverErrorCarriesChineseMessage 锁「事实随错误对象走」：
@@ -125,7 +140,8 @@ func TestScreeningFailoverErrorCarriesChineseMessage(t *testing.T) {
 	require.True(t, failoverErr.IsOpenAIUpstreamSafetyRejection(), "必须标记为审核拒绝")
 	require.Equal(t, OpenAIContentScreeningClientMessage(), failoverErr.ClientMessage,
 		"终态文案必须是中文审核说明，不能留「上游不可用」")
-	require.Equal(t, http.StatusBadGateway, failoverErr.ClientStatusCode)
+	require.Equal(t, http.StatusBadRequest, failoverErr.ClientStatusCode,
+		"终态状态码必须是 400：让客户端停止重放并提示用户改内容")
 	require.False(t, failoverErr.RetryableOnSameAccount, "换号语义不变：不在同一账号原地重试")
 }
 

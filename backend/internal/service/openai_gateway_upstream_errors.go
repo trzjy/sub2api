@@ -483,7 +483,7 @@ func newOpenAIUpstreamFailoverError(
 		failoverErr.Scope = GatewayFailureScopeAccount
 		failoverErr.Reason = openAIUpstreamSafetyRejectionReason
 		failoverErr.NextAccountAction = NextAccountRetry
-		failoverErr.ClientStatusCode = http.StatusBadGateway
+		failoverErr.ClientStatusCode = openAIContentScreeningClientStatus
 		// ClientMessage 必须是中文审核终态文案，不能留「上游不可用」：
 		// 两个终态写出点（handleFailoverExhausted / handleAnthropicFailoverExhausted）
 		// 的既定意图都是「ClientMessage 为空才回落审核文案」，这里预先塞「上游不可用」
@@ -1176,7 +1176,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		// 把「你的内容被拦」说成「网关坏了」。标记只影响文案选择，不改换号/停调语义。
 		if clientMsg == OpenAIContentScreeningClientMessage() {
 			failoverErr.Reason = openAIUpstreamSafetyRejectionReason
-			failoverErr.ClientStatusCode = http.StatusBadGateway
+			failoverErr.ClientStatusCode = openAIContentScreeningClientStatus
 			failoverErr.ClientMessage = clientMsg
 		}
 		return nil, failoverErr
@@ -1256,13 +1256,17 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	if isOpenAIContextWindowError(upstreamMsg, body) && clientMsg != "" {
 		errMsg = clientMsg
 	}
-	// 上游内容审核拒绝（含 Devin 200 错误信封）换中文终态文案：只改 message 文本，
-	// 状态码 / error.type / code / 换号语义全部保持上游原义。
+	// 上游内容审核拒绝（含 Devin 200 错误信封）：中文终态文案 + 400 invalid_request_error。
 	//
 	// clientMsg 由唯一事实源 openAIUpstreamClientMessage 给出，这里不再自行判定话术；
-	// 只要它已被改写成审核终态文案就直接采用，避免状态码 switch 的通用文案把它盖掉。
-	// 兼容路径（chat/completions + messages）同样只调那一个函数，因此天然一致。
+	// 只要它已被改写成审核终态文案，就说明这是一次**识别出来的**模型拒绝，
+	// 状态码与 error.type 一并改成「请求内容有问题」的语义。
+	//
+	// 只在这一个条件内改：未命中的上游故障仍走上面的 statusCode switch（502/429/503…），
+	// 生产 7 天 3082 个 502 里只有 84 个属于审核拒绝，其余不得被牵连。
 	if clientMsg == OpenAIContentScreeningClientMessage() {
+		statusCode = openAIContentScreeningClientStatus
+		errType = "invalid_request_error"
 		errMsg = clientMsg
 	}
 
@@ -1433,7 +1437,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		// 把「你的内容被拦」说成「网关坏了」。标记只影响文案选择，不改换号/停调语义。
 		if clientMsg == OpenAIContentScreeningClientMessage() {
 			failoverErr.Reason = openAIUpstreamSafetyRejectionReason
-			failoverErr.ClientStatusCode = http.StatusBadGateway
+			failoverErr.ClientStatusCode = openAIContentScreeningClientStatus
 			failoverErr.ClientMessage = clientMsg
 		}
 		return nil, failoverErr
@@ -1454,15 +1458,22 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		errType = "api_error"
 	}
 
-	// 上游用 2xx 承载错误信封时（Devin 的 permission_denied 就是 HTTP 200），
-	// 原样把 2xx 写给客户端会变成「HTTP 成功 + error 字段」：SDK 认为调用成功、
-	// 却解析不出内容，比 502 更难排查。错误处理函数里不存在「成功」这个语义，
-	// 客户端侧状态码一律归一成 502；ops 记录仍保留上游真实状态码（上面已写过）。
+	// 客户端侧状态码：错误处理函数里不存在「成功」语义，2xx（Devin 用 200 承载
+	// permission_denied 错误信封）一律不能原样写给客户端，否则会变成
+	// 「HTTP 成功 + error 字段」，SDK 认为调用成功却解析不出内容。
+	//
+	// 识别出来的内容审核拒绝额外改成 400 invalid_request_error：让客户端停止重放
+	// 并提示用户改内容，而不是当成网关故障。未命中的错误保持归一后的 502。
+	// ops 记录仍保留上游真实状态码（上面 setOpsUpstreamError 已写过）。
 	clientStatus := resp.StatusCode
-	if clientStatus >= 200 && clientStatus < 300 {
+	clientErrType := errType
+	if clientMsg == OpenAIContentScreeningClientMessage() {
+		clientStatus = openAIContentScreeningClientStatus
+		clientErrType = "invalid_request_error"
+	} else if clientStatus >= 200 && clientStatus < 300 {
 		clientStatus = http.StatusBadGateway
 	}
 
-	writeError(c, clientStatus, errType, clientMsg)
+	writeError(c, clientStatus, clientErrType, clientMsg)
 	return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 }

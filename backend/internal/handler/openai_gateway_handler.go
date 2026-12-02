@@ -2244,19 +2244,20 @@ func (h *OpenAIGatewayHandler) handleAnthropicFailoverExhausted(c *gin.Context, 
 		return
 	}
 	if failoverErr != nil && failoverErr.IsOpenAIUpstreamSafetyRejection() {
-		// 与 handleFailoverExhausted 同口径：审核拒绝耗尽时说上游不可用，不说是请求错。
+		// 2026-12-02 用户裁定（反转 2026-11-04 的口径）：审核拒绝是「你的请求内容
+		// 有问题」，必须让客户端知道，否则 SDK 会把同一条注定被拒的请求反复重放。
+		// 用 400 + invalid_request_error 让它停下来，并把中文说明展示给用户。
+		// 只作用于**识别出来的**审核拒绝；其余换号耗尽仍走下面的 mapUpstreamError。
 		status := failoverErr.ClientStatusCode
 		if status <= 0 {
-			status = http.StatusBadGateway
+			status = http.StatusBadRequest
 		}
 		message := strings.TrimSpace(failoverErr.ClientMessage)
 		if message == "" {
-			// 2026-11-04：换用中文终态文案。原先是「上游不可用」，会误导用户以为稍后重试
-			// 就好；实际是内容触发上游审核，必须改内容。英文原文更不许透传。
 			message = service.OpenAIContentScreeningClientMessage()
 		}
 		service.SetOpsUpstreamError(c, status, message, "")
-		h.anthropicStreamingAwareError(c, status, "api_error", message, streamStarted)
+		h.anthropicStreamingAwareError(c, status, "invalid_request_error", message, streamStarted)
 		return
 	}
 	if failoverErr != nil && failoverErr.IsOpenAICapacityShed() && strings.TrimSpace(failoverErr.ClientMessage) != "" {
@@ -4402,20 +4403,21 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 		return
 	}
 	if failoverErr.IsOpenAIUpstreamSafetyRejection() {
-		// 全部候选账号都被上游审核拒绝：这是上游侧不可用，不是客户端请求错误，
-		// 不能把 400 invalid_request 甩给客户端让它误以为是自己的参数问题。
+		// 2026-12-02 用户裁定（反转 2026-11-04 的口径）：全部候选账号都被上游审核
+		// 拒绝时，要明确告诉客户端「是你的内容有问题」，而不是伪装成上游故障。
+		// 502 会让客户端 SDK 自动重放同一条注定被拒的请求；400 + invalid_request_error
+		// 才能让它停下来并把中文说明展示给用户。
+		// 只作用于**识别出来的**审核拒绝；其余换号耗尽仍走下面的 mapUpstreamError。
 		status := failoverErr.ClientStatusCode
 		if status <= 0 {
-			status = http.StatusBadGateway
+			status = http.StatusBadRequest
 		}
 		message := strings.TrimSpace(failoverErr.ClientMessage)
 		if message == "" {
-			// 2026-11-04：换用中文终态文案。原先是「上游不可用」，会误导用户以为稍后重试
-			// 就好；实际是内容触发上游审核，必须改内容。英文原文更不许透传。
 			message = service.OpenAIContentScreeningClientMessage()
 		}
 		service.SetOpsUpstreamError(c, status, message, "")
-		h.handleStreamingAwareError(c, status, "api_error", message, streamStarted)
+		h.handleStreamingAwareError(c, status, "invalid_request_error", message, streamStarted)
 		return
 	}
 	if failoverErr.Reason == service.OpenAIHTTPContinuationUnsupportedReason {
