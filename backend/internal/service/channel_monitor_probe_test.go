@@ -781,6 +781,39 @@ func TestChannelMonitorProbe_GeminiGenerateContentSpecURL(t *testing.T) {
 			}
 		})
 	}
+
+	// PROBE-GEMINI-01：断言 generationConfig 关思考 + 32 token 预算（推理模型空 parts 根因）。
+	// 反序列化到结构体而非比对字节串，避免 map 序列化顺序影响断言。
+	{
+		acc := &Account{
+			ID:          1,
+			Platform:    PlatformGemini,
+			Type:        AccountTypeAPIKey,
+			Status:      StatusActive,
+			Credentials: map[string]any{"base_url": "https://upstream.example", "api_key": "k"},
+		}
+		spec, err := buildGeminiGenerateContentSpec(acc, model)
+		if err != nil {
+			t.Fatalf("buildGeminiGenerateContentSpec failed: %v", err)
+		}
+		var body struct {
+			GenerationConfig struct {
+				MaxOutputTokens int `json:"maxOutputTokens"`
+				ThinkingConfig  struct {
+					ThinkingBudget int `json:"thinkingBudget"`
+				} `json:"thinkingConfig"`
+			} `json:"generationConfig"`
+		}
+		if err := json.Unmarshal(spec.body, &body); err != nil {
+			t.Fatalf("request body not json: %v", err)
+		}
+		if body.GenerationConfig.MaxOutputTokens != 32 {
+			t.Fatalf("expected generationConfig.maxOutputTokens=32, got %d", body.GenerationConfig.MaxOutputTokens)
+		}
+		if body.GenerationConfig.ThinkingConfig.ThinkingBudget != 0 {
+			t.Fatalf("expected generationConfig.thinkingConfig.thinkingBudget=0, got %d", body.GenerationConfig.ThinkingConfig.ThinkingBudget)
+		}
+	}
 }
 
 // ---------- 测试 ⑩（定向 B1）：cursor oauth（或任一不可探协议）仍 unsupported ----------

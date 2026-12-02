@@ -542,6 +542,11 @@ func buildGeminiGenerateContentSpec(acc *Account, model string) (*probeReqSpec, 
 
 // buildGeminiGenerateContentSpecWithModel 是 generateContent 请求构造事实源；
 // upstreamModel 已是上游模型名，不再二次映射。
+//
+// generationConfig 用 maxOutputTokens=32 + thinkingConfig.thinkingBudget=0（关闭思考）：
+// 推理模型默认思考会吃满输出预算，导致 candidates[].parts 为空，而成功判定
+// probeGeminiDataHasText 要求 parts[].text 非空，于是探针永远判失败、无限续探（生产事故根因）。
+// 关思考 + 保留 32 token 预算兜底正文；主会话在生产服务器直连该上游实测 10/10 产出正文。
 func buildGeminiGenerateContentSpecWithModel(acc *Account, upstreamModel string) (*probeReqSpec, error) {
 	key := strings.TrimSpace(acc.GetCredential("api_key"))
 	if key == "" {
@@ -565,7 +570,10 @@ func buildGeminiGenerateContentSpecWithModel(acc *Account, upstreamModel string)
 			"contents": []map[string]any{
 				{"role": "user", "parts": []map[string]any{{"text": "hi"}}},
 			},
-			"generationConfig": map[string]any{"maxOutputTokens": 5},
+			"generationConfig": map[string]any{
+				"maxOutputTokens": 32,
+				"thinkingConfig":  map[string]any{"thinkingBudget": 0},
+			},
 		}),
 	}, nil
 }
