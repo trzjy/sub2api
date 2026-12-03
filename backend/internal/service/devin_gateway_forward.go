@@ -64,9 +64,13 @@ func (s *OpenAIGatewayService) forwardDevin(
 		return nil, errors.New("devin account is missing api_key credential")
 	}
 
-	// 剥离 devin 不支持的 JSON Schema 关键字（propertyNames / prefixItems）。
-	// 三个入口（chat / responses / messages）最终都汇合到这里，一次清洗即可全覆盖。
-	body = stripDevinUnsupportedToolSchemaKeywords(body)
+	// 归一化 tools：无 function 字段 / 空名的工具转成合法 function（这两类会触发
+	// Devin 上游 invalid_argument），同时照旧剥离不支持的 Schema 关键字。
+	// 三个入口（chat / responses / messages）最终都汇合到这里，一次处理即可全覆盖。
+	body, err := normalizeDevinTools(body)
+	if err != nil {
+		return nil, err
+	}
 
 	// 2. 模型映射：空回退原名；设置 ops 观测的上游模型。
 	upstreamModel := account.GetMappedModel(originalModel)
@@ -151,6 +155,157 @@ func (s *OpenAIGatewayService) forwardDevin(
 		return s.handleDevinStreamingResponse(ctx, resp, c, account, originalModel, upstreamModel, startTime, mode, includeUsage, ident)
 	}
 	return s.handleDevinNonStreamingResponse(ctx, resp, c, account, originalModel, upstreamModel, startTime, mode, ident)
+}
+
+// devinToolConversion 记录一次工具转换，仅用于低量告警（不记 name / 参数 / 请求体）。
+type devinToolConversion struct {
+	Index int    `json:"index"`
+	Type  string `json:"type"`
+}
+
+// devinLegalToolName 把任意类型名收敛为 Devin 可接受的工具名：只保留
+// [A-Za-z0-9_-]，空白与非法字符替换为下划线。返回空串表示无法生成合法名。
+func devinLegalToolName(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
+}
+
+// normalizeDevinTools 是 forwardDevin 唯一的 tools 归一化出口。
+//
+// Devin 上游实测：合法 function 工具（含复杂嵌套 schema）可正常提交；
+// 「无 function 字段」（如 x_search）和「function.name 全空白」会被上游以
+// invalid_argument 拒绝。因此这里不是丢弃工具，而是把它们转成合法 function
+// 占位（空名给合法名、无 function 的补 function + {"type":"object"} schema）。
+//
+// 已有合法 function 工具保持原样（包括原始字节），仅照旧做 Schema 清洗；
+// 没有任何改动时整份 body 字节不变。
+func normalizeDevinTools(body []byte) ([]byte, error) {
+	if len(body) == 0 {
+		return body, nil
+	}
+	var payload map[string]any
+	// UseNumber 保大整数原样，避免重序列化时经 float64 丢精度。
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if err := dec.Decode(&payload); err != nil {
+		return body, nil
+	}
+	tools, ok := payload["tools"].([]any)
+	if !ok {
+		return body, nil
+	}
+
+	// 取每个工具项的原始字节：未改动的合法工具用 RawMessage 原样写回，
+	// 保证「合法 + 非法」混合 body 中合法工具的字节形态不受转换影响。
+	rawItems := gjson.GetBytes(body, "tools").Array()
+
+	// 先把已有合法名全部登记，生成的占位名不得与它们冲突。
+	used := make(map[string]bool, len(tools))
+	for _, raw := range tools {
+		tool, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		fn, ok := tool["function"].(map[string]any)
+		if !ok {
+			continue
+		}
+		if name, ok := fn["name"].(string); ok && strings.TrimSpace(name) != "" {
+			used[name] = true
+		}
+	}
+
+	out := make([]any, len(tools))
+	changed := false
+	conversions := make([]devinToolConversion, 0)
+
+	for i, raw := range tools {
+		tool, isObject := raw.(map[string]any)
+		var fn map[string]any
+		if isObject {
+			fn, _ = tool["function"].(map[string]any)
+		}
+		name, _ := fn["name"].(string)
+		valid := isObject && fn != nil && strings.TrimSpace(name) != ""
+
+		itemChanged := false
+		if valid {
+			if i < len(rawItems) {
+				out[i] = json.RawMessage(rawItems[i].Raw)
+			} else {
+				out[i] = tool
+			}
+		} else {
+			typ, _ := tool["type"].(string) // 字符串/ null 工具项 typ 为空
+			base := devinLegalToolName(typ)
+			if base == "" {
+				base = fmt.Sprintf("unnamed_tool_%d", i)
+			}
+			generated := base
+			if used[generated] {
+				generated = fmt.Sprintf("%s_%d", base, i)
+				for suffix := 2; used[generated]; suffix++ {
+					generated = fmt.Sprintf("%s_%d_%d", base, i, suffix)
+				}
+			}
+			used[generated] = true
+
+			description, _ := fn["description"].(string)
+			var params any
+			if fn != nil && fn["parameters"] != nil {
+				params = fn["parameters"]
+			}
+			if params == nil {
+				params = map[string]any{"type": "object"}
+			}
+			fn = map[string]any{
+				"name":        generated,
+				"description": description,
+				"parameters":  params,
+			}
+			tool = map[string]any{"type": "function", "function": fn}
+			out[i] = tool
+			itemChanged = true
+			conversions = append(conversions, devinToolConversion{Index: i, Type: typ})
+		}
+
+		// 合法 / 转换后的工具都照旧递归清洗 schema（propertyNames / prefixItems）。
+		if params, exists := fn["parameters"]; exists {
+			stripDevinSchemaNode(params, &itemChanged)
+		}
+		if itemChanged {
+			changed = true
+			out[i] = tool
+		}
+	}
+
+	if !changed {
+		return body, nil
+	}
+	if len(conversions) > 0 {
+		slog.Warn("devin tools normalized: converted invalid tool declarations",
+			"converted_count", len(conversions),
+			"converted_tools", conversions)
+	}
+	payload["tools"] = out
+	normalized, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("devin: normalize tools: %w", err)
+	}
+	return normalized, nil
 }
 
 // stripDevinUnsupportedToolSchemaKeywords 剥离 devin 上游不支持的 JSON Schema

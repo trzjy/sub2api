@@ -3,6 +3,8 @@
 package service
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -161,4 +163,145 @@ func TestStripDevinUnsupportedToolSchemaKeywords_DataFieldsUntouched(t *testing.
 		got := stripDevinUnsupportedToolSchemaKeywords(body)
 		require.Equal(t, body, got, "enum data objects must not be treated as schema nodes")
 	})
+}
+
+// requireDevinLegalToolName 校验工具名符合 Devin 可接受的形状。
+func requireDevinLegalToolName(t *testing.T, name string) {
+	t.Helper()
+	require.NotEmpty(t, strings.TrimSpace(name), "tool name must be non-empty")
+	for _, r := range name {
+		legal := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+			(r >= '0' && r <= '9') || r == '_' || r == '-'
+		require.True(t, legal, "illegal rune %q in tool name %q", r, name)
+	}
+}
+
+// ① x_search（无 function 字段）转成合法 function，而不是被丢弃。
+func TestNormalizeDevinTools_XSearchConverted(t *testing.T) {
+	body := []byte(`{"model":"gpt","tools":[{"type":"x_search"}],"messages":[]}`)
+	got, err := normalizeDevinTools(body)
+	require.NoError(t, err)
+	require.True(t, gjson.ValidBytes(got))
+	require.Equal(t, "function", gjson.GetBytes(got, "tools.0.type").String())
+	require.Equal(t, "x_search", gjson.GetBytes(got, "tools.0.function.name").String())
+	require.Equal(t, "object", gjson.GetBytes(got, "tools.0.function.parameters.type").String())
+	for _, tool := range gjson.GetBytes(got, "tools").Array() {
+		requireDevinLegalToolName(t, tool.Get("function.name").String())
+	}
+}
+
+// ② 空名 / 全空白名 function 工具：补合法占位名，schema 与 description 保留。
+func TestNormalizeDevinTools_EmptyAndWhitespaceName(t *testing.T) {
+	body := []byte(`{"tools":[
+		{"type":"function","function":{"name":"","description":"d1","parameters":{"type":"object","properties":{"a":{"type":"integer"}}}}},
+		{"type":"function","function":{"name":"  \t ","description":"d2","parameters":{"type":"object","propertyNames":{"pattern":"^x"}}}}
+	]}`)
+	got, err := normalizeDevinTools(body)
+	require.NoError(t, err)
+	require.True(t, gjson.ValidBytes(got))
+
+	require.Equal(t, "function", gjson.GetBytes(got, "tools.0.function.name").String())
+	require.Equal(t, "d1", gjson.GetBytes(got, "tools.0.function.description").String())
+	require.Equal(t, "integer", gjson.GetBytes(got, "tools.0.function.parameters.properties.a.type").String())
+
+	name1 := gjson.GetBytes(got, "tools.1.function.name").String()
+	requireDevinLegalToolName(t, name1)
+	require.NotEqual(t, "function", name1, "generated names must be unique")
+	require.Equal(t, "d2", gjson.GetBytes(got, "tools.1.function.description").String())
+	require.NotContains(t, string(got), "propertyNames", "kept schema must still be cleaned")
+}
+
+// ③ 非对象工具项（字符串 / 数字 / null）转成合法 function 占位。
+func TestNormalizeDevinTools_NonObjectToolItems(t *testing.T) {
+	body := []byte(`{"tools":["do_thing",42,null,{"type":"function","function":{"name":"ok"}}]}`)
+	got, err := normalizeDevinTools(body)
+	require.NoError(t, err)
+	require.True(t, gjson.ValidBytes(got))
+
+	tools := gjson.GetBytes(got, "tools").Array()
+	require.Len(t, tools, 4)
+	require.Equal(t, "unnamed_tool_0", tools[0].Get("function.name").String())
+	require.Equal(t, "unnamed_tool_1", tools[1].Get("function.name").String())
+	require.Equal(t, "unnamed_tool_2", tools[2].Get("function.name").String())
+	require.Equal(t, "ok", tools[3].Get("function.name").String(), "already-valid tool name must survive")
+	for _, tool := range tools {
+		require.Equal(t, "function", tool.Get("type").String())
+		requireDevinLegalToolName(t, tool.Get("function.name").String())
+	}
+}
+
+// ④ 混合批次：合法工具字节形态不变、字段完整；非法工具被转换且无重名。
+func TestNormalizeDevinTools_MixedKeepsValidToolBytes(t *testing.T) {
+	body := []byte(`{"model":"gpt","tools":[
+		{"type":"function","function":{"name":"get_weather","description":"look up weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}},
+		{"type":"x_search"},
+		{"type":"function","function":{"name":"","description":"legacy","parameters":{"type":"object","propertyNames":{"pattern":"^x"}}}}
+	],"messages":[]}`)
+	got, err := normalizeDevinTools(body)
+	require.NoError(t, err)
+	require.True(t, gjson.ValidBytes(got))
+
+	require.Equal(t, gjson.GetBytes(body, "tools.0").Raw, gjson.GetBytes(got, "tools.0").Raw,
+		"valid tool must stay byte-identical even when siblings are converted")
+	require.Equal(t, "string", gjson.GetBytes(got, "tools.0.function.parameters.properties.city.type").String())
+	require.Equal(t, "city", gjson.GetBytes(got, "tools.0.function.parameters.required.0").String())
+	require.NotContains(t, string(got), "propertyNames")
+
+	tools := gjson.GetBytes(got, "tools").Array()
+	seen := make(map[string]bool, len(tools))
+	for _, tool := range tools {
+		require.Equal(t, "function", tool.Get("type").String())
+		name := tool.Get("function.name").String()
+		requireDevinLegalToolName(t, name)
+		require.False(t, seen[name], "duplicate tool name %q", name)
+		seen[name] = true
+	}
+}
+
+// ⑤ Codex 形态大包：几十个合法工具 + 若干非法工具 + 嵌套 $defs/propertyNames。
+func TestNormalizeDevinTools_CodexLargeBody(t *testing.T) {
+	const validCount = 60
+	var b strings.Builder
+	b.WriteString(`{"model":"gpt","tools":[`)
+	for i := 0; i < validCount; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `{"type":"function","function":{"name":"tool_%d","description":"%s",`+
+			`"parameters":{"type":"object","$defs":{"node":{"type":"object",`+
+			`"properties":{"id":{"type":"integer"},"child":{"$ref":"#/$defs/node"}},`+
+			`"propertyNames":{"pattern":"^[a-z]+$"}}},`+
+			`"properties":{"items":{"type":"array","items":{"$ref":"#/$defs/node"}},`+
+			`"limit":{"type":"integer"}}}}}`, i, strings.Repeat("d", 1800))
+	}
+	b.WriteString(`,{"type":"x_search"},{"type":"function","function":{"name":"   ","description":"blank","parameters":{"type":"object"}}}`)
+	b.WriteString(`],"tool_result":{"value":9007199254740993},"messages":[]}`)
+	body := []byte(b.String())
+	require.Greater(t, len(body), 120*1024, "fixture should be a realistic large Codex body")
+
+	got, err := normalizeDevinTools(body)
+	require.NoError(t, err)
+	require.True(t, gjson.ValidBytes(got))
+	require.Greater(t, len(got), 100*1024, "output must not collapse in size")
+	require.Contains(t, string(got), "9007199254740993", "large integer must survive")
+	require.NotContains(t, string(got), "propertyNames")
+	require.NotContains(t, string(got), "prefixItems")
+
+	tools := gjson.GetBytes(got, "tools").Array()
+	require.Len(t, tools, validCount+2)
+	seen := make(map[string]bool, len(tools))
+	for _, tool := range tools {
+		name := tool.Get("function.name").String()
+		requireDevinLegalToolName(t, name)
+		require.False(t, seen[name], "duplicate tool name %q", name)
+		seen[name] = true
+	}
+}
+
+// ⑥ key 402 回归：只有干净 function 工具时整份 body 字节不变。
+func TestNormalizeDevinTools_CleanBodyByteIdentical(t *testing.T) {
+	body := []byte(`{"model":"gpt","tools":[{"type":"function","function":{"name":"get_weather","description":"d","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}},{"type":"function","function":{"name":"search","parameters":{"type":"object"}}}],"messages":[]}`)
+	got, err := normalizeDevinTools(body)
+	require.NoError(t, err)
+	require.Equal(t, body, got)
 }
