@@ -81,3 +81,34 @@ func TestBuildGeminiAIStudioModelActionURLRejectsNonConformingModel(t *testing.T
 	_, err = buildGeminiAIStudioModelActionURL("", "gemini-2.5-pro", "generateContent", false)
 	require.Error(t, err)
 }
+
+// TestValidateGeminiBaseURLVersionSegment 锁定配号阶段的 /v1 误配拦截：
+// Gemini 上游端点固定 /v1beta，base 以 /v1 结尾会拼出 /v1/v1beta 并触发 404，
+// 配号时必须给出中文提示。query 形态与 /v1beta 结尾均不得误伤。
+func TestValidateGeminiBaseURLVersionSegment(t *testing.T) {
+	// 误配 /v1：必须拦，给中文提示。
+	for _, base := range []string{
+		"https://generativelanguage.googleapis.com/v1",
+		"https://generativelanguage.googleapis.com/v1/",
+		"https://relay.example.com/gemini/v1",
+		// query-bearing base 的 path 同为 /v1，底层同样会拼出 /v1/v1beta，一并拦下。
+		"https://upstream.example/v1?redirect=/",
+	} {
+		msg := validateGeminiBaseURLVersionSegment(base)
+		require.NotEmpty(t, msg, "base %q must be rejected", base)
+		require.Contains(t, msg, "/v1")
+	}
+
+	// 合法形态：裸 base /v1beta 结尾 / 其他子路径 / query / 空，均放行。
+	for _, base := range []string{
+		"https://generativelanguage.googleapis.com",
+		"https://generativelanguage.googleapis.com/",
+		"https://generativelanguage.googleapis.com/v1beta",
+		"https://generativelanguage.googleapis.com/v1beta/",
+		"https://relay.example.com/gemini/v2",
+		"",
+		"   ",
+	} {
+		require.Empty(t, validateGeminiBaseURLVersionSegment(base), "base %q must pass", base)
+	}
+}

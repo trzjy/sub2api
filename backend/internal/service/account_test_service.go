@@ -3592,6 +3592,11 @@ func (s *AccountTestService) buildGeminiAPIKeyRequest(ctx context.Context, accou
 	if err != nil {
 		return nil, err
 	}
+	// Gemini 上游端点固定以 /v1beta 结尾；base 误配成 /v1 会被拼出 /v1/v1beta
+	// 并被上游回 404 Invalid URL。配号阶段即拦下，给出中文提示，别等转发时才暴露。
+	if e := validateGeminiBaseURLVersionSegment(normalizedBaseURL); e != "" {
+		return nil, fmt.Errorf("%s", e)
+	}
 
 	// Use streamGenerateContent for real-time feedback
 	fullURL, err := buildGeminiAIStudioModelActionURL(normalizedBaseURL, modelID, "streamGenerateContent", true)
@@ -3632,6 +3637,10 @@ func (s *AccountTestService) buildGeminiOAuthRequest(ctx context.Context, accoun
 		normalizedBaseURL, err := s.validateUpstreamBaseURL(baseURL)
 		if err != nil {
 			return nil, err
+		}
+		// 同 APIKey 分支：base 误配 /v1 会拼出 /v1/v1beta，配号阶段拦下给中文提示。
+		if e := validateGeminiBaseURLVersionSegment(normalizedBaseURL); e != "" {
+			return nil, fmt.Errorf("%s", e)
 		}
 		fullURL, err := buildGeminiAIStudioModelActionURL(normalizedBaseURL, modelID, "streamGenerateContent", true)
 		if err != nil {

@@ -3,8 +3,34 @@ package service
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 )
+
+// validateGeminiBaseURLVersionSegment 在配号阶段识别 Gemini base_url 的版本段误配。
+//
+// Gemini 上游端点固定以 /v1beta 结尾（见 buildVersionedEndpointURL 的 endpointFamilyGemini
+// 判定）；base 若误配成聚合平台风格的 /v1 结尾，会被拼出 /v1/v1beta/... 并被上游回
+// 404 Invalid URL。转发侧的 buildVersionedEndpointURL 刻意保留该错配以暴露问题
+// （既有锁定契约），因此改在配号入口拦下——不让新的错配账号进入调度池。
+//
+// 返回空串表示 base 合法；非空为给管理员的中文提示。仅判路径尾段，不动 query，
+// URL 解析失败时放行（格式校验由 validateUpstreamBaseURL 负责，此处不重复）。
+func validateGeminiBaseURLVersionSegment(rawBaseURL string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(rawBaseURL), "/")
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return ""
+	}
+	path := strings.TrimRight(parsed.Path, "/")
+	if strings.HasSuffix(path, "/v1") {
+		return "Gemini 账号的 base_url 末尾不能是 /v1：上游端点固定为 /v1beta，填 /v1 会拼出错误地址并导致 404。请去掉 /v1 或改为 /v1beta 后重试。"
+	}
+	return ""
+}
 
 // geminiAIStudioActions 是允许出现在上游 URL 里的 action 集合，与 ForwardNative
 // 的入站校验保持一致，同时避免 compat 侧把可变字符串直接拼进 path。
