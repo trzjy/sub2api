@@ -394,3 +394,45 @@ func TestAccountListItemFromAccount_BalanceProbeCapableProjection(t *testing.T) 
 		require.NotContains(t, string(item2Raw), "balance_probe_capable")
 	})
 }
+
+// TestAccountListItemFromAccount_BalanceProbeProjection 锁定 lite 列表与完整 DTO
+// 的 balance_probe 配置同值。账号列表页固定走 lite=1，前端余额行的显示开关
+// account.balance_probe?.enabled 依赖该字段；此前 lite 投影漏掉它，导致同一账号
+// 刚添加时显示余额、刷新后又消失。
+func TestAccountListItemFromAccount_BalanceProbeProjection(t *testing.T) {
+	t.Run("enabled config -> lite JSON carries balance_probe", func(t *testing.T) {
+		svc := dtoKimiRelayAccount()
+		svc.Credentials["balance_probe"] = map[string]any{
+			"enabled":     true,
+			"url":         "https://probe.example.com/api/usage",
+			"bearer_auth": true,
+		}
+		full := AccountFromServiceShallow(svc)
+		require.NotNil(t, full.BalanceProbe)
+		require.True(t, full.BalanceProbe.Enabled)
+
+		item := AccountListItemFromAccount(full)
+		require.NotNil(t, item)
+		require.NotNil(t, item.BalanceProbe)
+		require.Equal(t, full.BalanceProbe, item.BalanceProbe)
+
+		itemRaw, err := json.Marshal(item)
+		require.NoError(t, err)
+		require.Contains(t, string(itemRaw), `"balance_probe":{`)
+		require.Contains(t, string(itemRaw), `"enabled":true`)
+	})
+
+	t.Run("disabled config -> lite JSON omits field", func(t *testing.T) {
+		svc := dtoKimiRelayAccount() // 无 balance_probe 凭据
+		full := AccountFromServiceShallow(svc)
+		require.Nil(t, full.BalanceProbe)
+
+		item := AccountListItemFromAccount(full)
+		require.NotNil(t, item)
+		require.Nil(t, item.BalanceProbe)
+
+		itemRaw, err := json.Marshal(item)
+		require.NoError(t, err)
+		require.NotContains(t, string(itemRaw), `"balance_probe"`)
+	})
+}
