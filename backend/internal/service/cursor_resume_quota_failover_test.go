@@ -93,6 +93,47 @@ func TestCursorResumeQuotaExhaustedPublishedKeepsOriginalError(t *testing.T) {
 	require.Equal(t, 1, n)
 }
 
+// TestCursorResumeParameterUnsupportedReturnsRebuildSentinel 覆盖续轮参数拒绝：
+// 本 HTTP 尚未发布正文时，必须沿既有重建入口换号，而不是回 502/resume_failed。
+func TestCursorResumeParameterUnsupportedReturnsRebuildSentinel(t *testing.T) {
+	calls := []cursorFullChainCall{{CallID: "call_1", Name: "get_weather", City: "hangzhou", ExecID: 101, IDField: []byte("exec-101")}}
+	svc, body := freshResumeQuotaFixture(t, cursorFullChainScript{
+		calls:     calls,
+		afterText: cursorNoticeWithEvent,
+		usage:     [4]uint64{12601, 15, 128, 0},
+	})
+
+	w, result, err := resumeSession(t, svc, body)
+	require.Error(t, err)
+	require.Nil(t, result)
+
+	var rebuild *CursorResumeRebuildError
+	require.ErrorAs(t, err, &rebuild, "续轮参数拒绝且未发布正文时必须换号重建")
+	require.Equal(t, GatewayFailureReason("cursor_unsupported_model_parameters"), rebuild.Reason)
+	require.ErrorIs(t, err, ErrCursorUpstreamParameterUnsupported, "原始参数拒绝错误链必须保留")
+	require.Empty(t, w.Body.String(), "重建前不得向客户端发布拒绝模板")
+}
+
+// TestCursorResumeParameterUnsupportedPublishedKeepsOriginalError 覆盖续轮的 mid-stream 门禁：
+// 已发布本 HTTP 正文后只保留原始拒绝错误，不允许拼接另一账号的响应。
+func TestCursorResumeParameterUnsupportedPublishedKeepsOriginalError(t *testing.T) {
+	svc := &CursorExecutionService{sessions: newCursorSessionStore()}
+	session := &cursorSessionRecord{
+		id:           "resume-parameter-unsupported-published",
+		spec:         cursorSessionSpec{accountID: 42, requestedModel: "cursor-test-model"},
+		state:        cursorSessionRunning,
+		finalizeDone: make(chan struct{}),
+		logCtx:       context.Background(),
+	}
+
+	rebuild := svc.cursorResumeRebuildError(
+		session,
+		&CursorParameterUnsupportedError{Template: cursorNoticeWithEvent, EventID: "8"},
+		true,
+	)
+	require.Nil(t, rebuild, "已发布正文后禁止续轮换号重建")
+}
+
 // admissionTestPlan 构造一个"声明续轮"的计划：results 非空、historyCallIDs 为空。
 //
 // historyComplete 由用例显式指定：true = 正文可独立重建（chat/messages/gemini 口径）；

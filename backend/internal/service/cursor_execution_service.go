@@ -1205,7 +1205,7 @@ func (s *CursorExecutionService) cursorDrainAttachedOutput(
 //
 // 仅当以下条件全部成立时返回非 nil：
 //   - 本 HTTP 尚未向客户端写出任何语义字节（publishedThisHTTP=false）；
-//   - 错误属账号级终态：流内当日额度耗尽模板、上游拒付模板、非业务码的上游终态错误。
+//   - 错误属账号级终态：流内当日额度耗尽模板、上游拒付模板、参数拒绝、非业务码的上游终态错误。
 //
 // 拒付/额度同时触发同一个停号回调（§2.4-5：与 Execute 共用一处回调，不新建通道）；
 // 非业务码上游故障不停号（与 Execute 的同名分类保持一致，只换号冷却）。
@@ -1225,6 +1225,7 @@ func (s *CursorExecutionService) cursorResumeRebuildError(
 	)
 	var quotaErr *CursorQuotaExhaustedError
 	var keyErr *CursorKeyRejectedError
+	var parameterErr *CursorParameterUnsupportedError
 	var writeErr *cursorResumeUpstreamWriteError
 	switch {
 	case errors.As(err, &quotaErr):
@@ -1236,6 +1237,11 @@ func (s *CursorExecutionService) cursorResumeRebuildError(
 		// 进而被探针清回候选池、绕过管理员核实）；独立永久停用动作由下方
 		// reason==cursorKeyRejectedReason 分支触发，不走 notifyAccountExhausted 的停调冷却。
 		reason = cursorKeyRejectedReason
+		matched = true
+	case errors.As(err, &parameterErr):
+		// 与 Execute 保持同一语义：参数拒绝是上游对本账号的瞬时拒绝，
+		// 不停号、不冷却，但在本 HTTP 尚未出字节时必须换号重建，不能落入 resume_failed。
+		reason = GatewayFailureReason("cursor_unsupported_model_parameters")
 		matched = true
 	case errors.As(err, &writeErr):
 		// The result frame was encoded successfully, but the original AgentRun
@@ -1271,7 +1277,22 @@ func (s *CursorExecutionService) cursorResumeRebuildError(
 	session.mu.Lock()
 	accountID := session.spec.accountID
 	requestedModel := session.spec.requestedModel
+	deliveredBatches := session.deliveredBatchSeq
 	session.mu.Unlock()
+	if reason == GatewayFailureReason("cursor_unsupported_model_parameters") {
+		fields := []zap.Field{
+			zap.Int64("account_id", accountID),
+			zap.Bool("body_published", publishedThisHTTP),
+			zap.Int("delivered_batches", int(deliveredBatches)),
+			zap.String("reason", "upstream_rejected_model_parameters"),
+		}
+		cursorPhaseLog(session.phaseContext(), zapcore.WarnLevel, "cursor_unsupported_model_parameters_detected", requestedModel, fields...)
+		if !publishedThisHTTP {
+			cursorPhaseLog(session.phaseContext(), zapcore.WarnLevel, "cursor_unsupported_model_parameters_failover", requestedModel, fields...)
+			// 与普通执行路径保持一致：参数拒绝不停号，只排程后台恢复探测。
+			s.notifyAccountRejectProbe(session.phaseContext(), accountID, "upstream_rejected_model_parameters", requestedModel)
+		}
+	}
 	// 拒钥：永久停用回调（与是否已发布字节无关，账号确实被拒，必须停用）。
 	// 独立于 quota 的 notifyAccountExhausted 停调冷却（拒钥不写任何停调）。
 	if reason == cursorKeyRejectedReason && s.accountKeyRejectedHandler != nil {
