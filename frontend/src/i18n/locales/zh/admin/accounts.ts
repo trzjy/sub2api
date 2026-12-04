@@ -628,8 +628,6 @@ export default {
           ALIYUN_BAD_ENDPOINT: '这个账号的接口地址不是阿里 Token Plan 入口，改成 Token Plan 的地址',
           ALIYUN_HOST_UNRESOLVABLE: '认不出这个账号对应的阿里云主机，检查接口地址是否填错',
           ALIYUN_QUOTA_UNAVAILABLE: '拉不到阿里云官方额度数据，稍后重试',
-          ALIYUN_BILLING_UNAVAILABLE: '拉不到阿里云账单，查不到订阅档位，稍后重试',
-          ALIYUN_TIER_UNKNOWN: '阿里云官方返回的档位额度对不上，请核对订阅',
           ALIYUN_POOL_RESOLVE_FAILED: '没能把这几个账号归到同一个额度池，稍后重试',
           ALIYUN_USAGE_STATS_UNAVAILABLE: '读不到本机的调用记录，稍后重试',
           ALIYUN_CONSOLE_COOKIE_REQUIRED: '个人版的官方用量接口只认浏览器登录态，给这个账号补一份百炼控制台 Cookie 就能看到已用量',

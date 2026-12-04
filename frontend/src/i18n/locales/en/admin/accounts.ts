@@ -393,8 +393,6 @@ export default {
           ALIYUN_BAD_ENDPOINT: 'This account\'s endpoint is not an Aliyun Token Plan endpoint',
           ALIYUN_HOST_UNRESOLVABLE: 'Cannot resolve the Aliyun host for this account; check the endpoint',
           ALIYUN_QUOTA_UNAVAILABLE: 'Cannot fetch the official Aliyun quota data; retry later',
-          ALIYUN_BILLING_UNAVAILABLE: 'Cannot fetch the Aliyun bill; the plan tier is unknown',
-          ALIYUN_TIER_UNKNOWN: 'The official Aliyun tier quota does not match; check the subscription',
           ALIYUN_POOL_RESOLVE_FAILED: 'Cannot group these accounts into one quota pool',
           ALIYUN_USAGE_STATS_UNAVAILABLE: 'Cannot read local request records; retry later',
           ALIYUN_CONSOLE_COOKIE_REQUIRED: 'The official personal-plan usage API only accepts a browser session; add a Bailian console cookie to this account to see used credits',

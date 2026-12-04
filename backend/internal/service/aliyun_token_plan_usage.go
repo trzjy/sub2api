@@ -2,16 +2,12 @@ package service
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
-
-	"github.com/tidwall/gjson"
 )
 
 // 阿里云百炼 Token Plan 用量显示：读官方数据，不做本地实算。
@@ -34,24 +30,23 @@ import (
 //     GET /tokenplan/subscription/seat-detail → Data.Items[].EquityList[].
 //                                     CycleTotalValue / CycleSurplusValue / CycleEndTime。
 //
-//  2. **个人版 solo**（本项目当前账号；账单商品码 sfm_tokenplansolo_public_cn）：
+//  2. **个人版 solo**（本项目当前账号）：
 //     OpenAPI 侧 GetSubscriptionStats 返回 {"Success":true} 但**无 Data**（没有席位），
 //     seat-detail / shared-packages 均 Total 0，GetTokenPlanAccountDetail 只有账号与
 //     组织信息。官方给程序读个人版用量的唯一通道是**控制台登录态**（Cookie + sec_token）：
-//     zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/{usage,subscription,quota-config}
+//     zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/usage
 //     （官方 CLI 源码里声明 auth=console）。
-//     实测：用 AK/SK 换来的 CLI token 打这三个接口一律
+//     实测：用 AK/SK 换来的 CLI token 打这个接口一律
 //     `BailianGateway.Team.NotAuthorised`；sk-sp- Key 各种放法一律
 //     `BailianGateway.Login.NotLogined`；**官方 CLI 自身**用同一对 AK/SK 走同一条路
 //     得到完全相同的错误码 ⇒ 官方对 RAM 子账号的既定限制，不是实现问题。
-//     唯一用 AK/SK 能读通的是 **quota-config**（官方档位配额表，静态），它给出各档位的
-//     官方额度总量（standard.monthly=80000 等）。
 //
 // ## 本文件的探测口径
 //
 //   - 团队席位版：官方 stats/seat-detail 直接给「总额度 / 剩余额度 / 重置时间」⇒ 全是官方值。
-//   - 个人版：官方 quota-config 给档位与总额度（零计算）；官方 usage 接口给
-//     「已用百分比 + 重置时间」（需账号配控制台 Cookie）。
+//   - 个人版：官方 usage 接口（需账号配控制台 Cookie）直接给
+//     「套餐总量 / 已用量 / 已用百分比 / 重置时间」四个原值，不做账单定档位与折算。
+//   - 没配 Cookie 或月窗口四字段不齐 ⇒ 失败关闭，不落任何部分数据。
 //   - 绝不用本仓调用日志折算 Credits。
 
 const (
@@ -120,26 +115,20 @@ func aliyunTokenPlanRegionForHost(host string) string {
 type aliyunQuotaSnapshot struct {
 	// PlanName 是官方档位名（standard / lite / essential / pro；团队席位版是席位档位）。
 	PlanName string `json:"plan_name"`
-	// MonthlyCredit 是官方给出的该档位每月 Credits 额度（quota-config / SeatCredits）。
+	// MonthlyCredit 是官方给出的每月 Credits 总量
+	// （团队席位版 = SeatCredits；个人版 = per1MonthTotalCredits）。
 	MonthlyCredit float64 `json:"monthly_credit"`
-	// FiveHourCredit 是官方给出的 5 小时窗口额度（quota-config 的 five_hour）。
+	// FiveHourCredit 是官方给出的 5 小时窗口额度（团队席位版保留，个人版不产出）。
 	FiveHourCredit float64 `json:"five_hour_credit,omitempty"`
 	// UsedCredit 是**已用** Credits。
-	//
-	// 数据来源分两种，都不涉及本地按 token 折算：
 	//   - 团队席位版：官方 SeatCredits - SeatRemainingCredits（官方两个数相减）。
-	//   - 个人版：官方 usage 接口给的是**已用百分比**，官方不直接给 Credits 数；
-	//     此处按「官方百分比 × 官方 quota-config 月额度」换算成 Credits 便于阅读，
-	//     换算的两个因子都是官方值，不是本地估的。
-	//
-	// ⚠️ 语义边界：官方百分比对应的**实际配额**未必等于档位上限（叠加用量包时更高），
-	// 所以个人版的 UsedCredit 是「按档位上限折算的参考值」，UsedPercent 才是官方原值。
+	//   - 个人版：官方 usage 接口的 per1MonthUsedCredits 原值。
 	UsedCredit float64 `json:"used_credit"`
 	// RemainingCredit 是剩余 Credits（团队席位版 = 官方 SeatRemainingCredits）。
 	RemainingCredit float64 `json:"remaining_credit"`
-	// UsedPercent 是**官方原值**的已用百分比（0-100+）。
+	// UsedPercent 是已用百分比（0-100）。
 	// 团队席位版 = 官方 SeatCredits/SeatRemainingCredits 推出的百分比；
-	// 个人版 = 官方 usage 接口的 per{N}MonthPercentage × 100（原值，未加工）。
+	// 个人版 = 官方 usage 接口的 per1MonthPercentage（0-1）× 100（进度条契约）。
 	UsedPercent float64 `json:"used_percent"`
 	// ResetAt 是官方给出的重置时间（RFC3339）。
 	ResetAt string `json:"reset_at,omitempty"`
@@ -168,10 +157,6 @@ const (
 	aliyunErrHostUnresolvable = "ALIYUN_HOST_UNRESOLVABLE"
 	// aliyunErrQuotaUnavailable：官方额度接口调用失败（网络/权限/接口报错）。
 	aliyunErrQuotaUnavailable = "ALIYUN_QUOTA_UNAVAILABLE"
-	// aliyunErrBillingUnavailable：官方账单拉不到（反查不出档位）。
-	aliyunErrBillingUnavailable = "ALIYUN_BILLING_UNAVAILABLE"
-	// aliyunErrTierUnknown：官方没给出可识别的档位配额。
-	aliyunErrTierUnknown = "ALIYUN_TIER_UNKNOWN"
 	// aliyunErrPoolResolveFailed：额度池归并失败。
 	aliyunErrPoolResolveFailed = "ALIYUN_POOL_RESOLVE_FAILED"
 	// aliyunErrUsageStatsUnavailable：本仓用量读取失败（保留码，前端有中文文案）。
@@ -191,8 +176,6 @@ type aliyunQuotaPool struct {
 	AccountIDs []int64
 	// PoolAccountCount 是池内账号数。
 	PoolAccountCount int
-	// AnchorDay 是池内最早创建账号的创建日（订阅月锚点）。
-	AnchorDay int
 }
 
 // aliyunQuotaPoolKey 生成额度池归组键：主机 + AccessKey 主体。
@@ -233,7 +216,6 @@ func (s *CNProviderQuotaService) aliyunResolveQuotaPool(
 		return nil, err
 	}
 	pool := &aliyunQuotaPool{PoolKey: poolKey, AccountIDs: []int64{account.ID}, PoolAccountCount: 1}
-	anchorDay := account.CreatedAt.Day()
 	for i := range candidates {
 		candidate := &candidates[i]
 		if candidate.ID == account.ID {
@@ -252,39 +234,8 @@ func (s *CNProviderQuotaService) aliyunResolveQuotaPool(
 		}
 		pool.AccountIDs = append(pool.AccountIDs, candidate.ID)
 		pool.PoolAccountCount++
-		if day := candidate.CreatedAt.Day(); day < anchorDay {
-			anchorDay = day
-		}
 	}
-	pool.AnchorDay = anchorDay
 	return pool, nil
-}
-
-// aliyunSubscriptionMonthRange 算本期订阅月的起止（锚点 = 池内最早创建账号的创建日）。
-//
-// 官方口径：额度按**订阅月**重置，重置时间取决于订阅日期（不是每月 1 日）。
-func aliyunSubscriptionMonthRange(now time.Time, anchorDay int) (time.Time, time.Time) {
-	if anchorDay < 1 || anchorDay > 31 {
-		anchorDay = 1
-	}
-	loc := aliyunTokenPlanLoc()
-	local := now.In(loc)
-	start := time.Date(local.Year(), local.Month(), anchorDay, 0, 0, 0, 0, loc)
-	end := start.AddDate(0, 1, 0)
-	if !local.Before(start) {
-		return start, end
-	}
-	// 已过锚点 ⇒ 本期是上个月开始的那一期。
-	return start.AddDate(0, -1, 0), end.AddDate(0, -1, 0)
-}
-
-// aliyunTokenPlanLoc 返回阿里计费时区（Asia/Shanghai）。
-var aliyunTokenPlanLoc = func() *time.Location {
-	loc, err := time.LoadLocation("Asia/Shanghai")
-	if err != nil {
-		return time.FixedZone("CST", 8*3600)
-	}
-	return loc
 }
 
 // aliyunInsufficientQuotaPattern 匹配上游"额度用尽"的硬信号。
@@ -301,156 +252,13 @@ func aliyunIsInsufficientQuota(body []byte) bool {
 	return aliyunInsufficientQuotaPattern.Match(body)
 }
 
-// aliyunFetchSubscriptionFee 读官方账单当月金额（个人版套餐费）。
-//
-// 返回金额与是否 solo 商品码。
-func (s *CNProviderQuotaService) aliyunFetchSubscriptionFee(
-	ctx context.Context,
-	account *Account,
-	signer *aliyunACS3Signer,
-	host string,
-	billMonth string,
-) (float64, bool, error) {
-	query := url.Values{}
-	query.Set("billMonth", billMonth)
-	query.Set("groupBy", `[{"code":"ARTICLE_CODE"}]`)
-	status, body, err := s.aliyunCallModelStudio(ctx, account, signer, host,
-		"/modelstudio/billing/overview", query)
-	if err != nil {
-		return 0, false, err
-	}
-	if status != http.StatusOK {
-		return 0, false, fmt.Errorf("aliyun billing http %d: %s",
-			status, truncate(strings.TrimSpace(string(body)), 240))
-	}
-	fee := 0.0
-	isSolo := false
-	groups := gjson.GetBytes(body, "data.groups")
-	if groups.Exists() {
-		for _, group := range groups.Array() {
-			amount := group.Get("amount")
-			if amount.Exists() {
-				if parsed, perr := strconv.ParseFloat(amount.String(), 64); perr == nil {
-					fee += parsed
-				}
-			}
-			for _, code := range group.Get("articleCodes").Array() {
-				if strings.EqualFold(code.String(), aliyunTokenPlanSoloProductCode) {
-					isSolo = true
-				}
-			}
-		}
-	}
-	if fee == 0 {
-		return 0, false, fmt.Errorf("aliyun billing returned no subscription fee")
-	}
-	return fee, isSolo, nil
-}
-
-// aliyunCallModelStudio 调一次 ModelStudio OpenAPI（/modelstudio/billing/* 等）。
-//
-// 签名统一用 ACS3-HMAC-SHA256（见 aliyun_token_plan_official.go）：
-// 2026-11-26 生产实测 —— 老 RPC 签名（HMAC-SHA1 + Date 头）**整条路都不通**：
-//   - Date 头要 RFC1123（ISO8601 ⇒ 服务端报 InvalidDate）
-//   - 即便用 RFC1123，服务端回显的 stringToSign 是 RPC 风格
-//     （Accept / Content-MD5 / Content-Type / Date 各占一行），
-//     与老 RPC 的 ROA 风格不同，怎么试都对不上
-//   - 同一个接口换 ACS3（x-acs-date = ISO8601）⇒ HTTP 200 直接拿到账单数据
-//
-// ⇒ 全站只保留 ACS3 一套签名，不再有"两套签名各写一份"的认知分裂。
-func (s *CNProviderQuotaService) aliyunCallModelStudio(
-	ctx context.Context,
-	account *Account,
-	signer *aliyunACS3Signer,
-	host string,
-	path string,
-	query url.Values,
-) (int, []byte, error) {
-	if s == nil || s.httpUpstream == nil {
-		return 0, nil, fmt.Errorf("http upstream is not configured")
-	}
-	targetURL := "https://" + host + path
-	if len(query) > 0 {
-		encoded := url.Values{}
-		for k, vs := range query {
-			for _, v := range vs {
-				encoded.Add(k, v)
-			}
-		}
-		targetURL += "?" + encoded.Encode()
-	}
-	validatedURL, err := cnValidateProbeURL(s.cfg, targetURL)
-	if err != nil {
-		return 0, nil, fmt.Errorf("aliyun probe url rejected: %w", err)
-	}
-	proxyURL := s.resolveProxyURL(ctx, account)
-	// 网络层瞬时故障做有界退避重试（业务错误不重试）。
-	return aliyunRetryOnTransient(ctx, 3, func() (int, []byte, error) {
-		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, validatedURL, nil)
-		if rerr != nil {
-			return 0, nil, fmt.Errorf("build aliyun request: %w", rerr)
-		}
-		// billing 这类接口按路径寻址，不带 x-acs-action（带了会 404 InvalidAction.NotFound）。
-		headers, herr := signer.aliyunACS3Sign(http.MethodGet, host, path, query, map[string]string{
-			"x-acs-version": aliyunModelStudioVersion,
-		}, nil, time.Now())
-		if herr != nil {
-			return 0, nil, herr
-		}
-		for k, v := range headers {
-			req.Header.Set(k, v)
-		}
-		account.ApplyHeaderOverrides(req.Header)
-
-		resp, derr := s.httpUpstream.Do(req, proxyURL, account.ID, maxInt(account.Concurrency, 1))
-		if derr != nil {
-			return 0, nil, fmt.Errorf("aliyun request failed: %w", derr)
-		}
-		defer func() { _ = resp.Body.Close() }()
-		body, _ := readAllLimited(resp.Body, aliyunQuotaMaxBodyBytes)
-		return resp.StatusCode, body, nil
-	})
-}
-
-// readAllLimited 读响应体（限长）。
-func readAllLimited(r interface{ Read([]byte) (int, error) }, limit int64) ([]byte, error) {
-	buf := make([]byte, 0, 4096)
-	tmp := make([]byte, 32*1024)
-	var total int64
-	for {
-		n, err := r.Read(tmp)
-		if n > 0 {
-			total += int64(n)
-			if total > limit {
-				keep := int(total - limit)
-				if keep < n {
-					buf = append(buf, tmp[:keep]...)
-				}
-				return buf, nil
-			}
-			buf = append(buf, tmp[:n]...)
-		}
-		if err != nil {
-			return buf, nil
-		}
-	}
-}
-
-// aliyunTierQuotaByName 从官方 quota-config 表里取某个档位的额度。
-func aliyunTierQuotaByName(table aliyunOfficialTierQuotaTable, name string) (aliyunOfficialTierQuota, bool) {
-	quota, ok := table[strings.ToLower(strings.TrimSpace(name))]
-	return quota, ok
-}
-
 // aliyunProbeTokenPlan 是阿里 Token Plan 用量探测的编排（读官方数据，零计算）。
 //
 // 分支：
 //  1. **团队席位版**（AK/SK）：官方 GetSubscriptionStats / GetSubscriptionSeatDetails
 //     直接给总额度、剩余额度、重置时间 ⇒ 全是官方值。
-//  2. **个人版 solo**（AK/SK + 可选控制台 Cookie）：
-//     - 官方 quota-config 给档位与官方额度总量（AK/SK 即可读）；
-//     - 官方 usage 接口给已用百分比与重置时间（**必须**控制台 Cookie，官方只认登录态）；
-//     - 没有 Cookie 时仍可给出档位与总额度，并明确告知"已用需要控制台登录态"。
+//  2. **个人版 solo**（必须配控制台 Cookie）：官方 usage 接口直接给出
+//     套餐总量 / 已用量 / 已用百分比 / 重置时间四个原值，按快照契约填充。
 //
 // 任一环节失败 → 失败关闭（明确错误码，不落快照、不产出假 0%）。
 func (s *CNProviderQuotaService) aliyunProbeTokenPlan(ctx context.Context, account *Account) (*CNProviderQuotaProbeResult, error) {
@@ -513,40 +321,14 @@ func (s *CNProviderQuotaService) aliyunProbeTokenPlan(ctx context.Context, accou
 		return s.aliyunFinishProbe(ctx, account, result, snapshot)
 	}
 
-	// 2) 个人版：官方 quota-config（AK/SK 可读）给档位与官方额度总量。
-	tierTable, tierErr := s.aliyunConsoleTierQuota(ctx, account, acs3, host)
-	if tierErr != nil {
-		slog.Warn("aliyun_quota_config_failed", "account_id", account.ID, "error", tierErr)
-	}
-	planName, monthlyCredit, fiveHourCredit := s.aliyunResolvePersonalTier(ctx, account, acs3, host, tierTable, tierErr)
-	if planName == "" {
-		result.Error = "aliyun subscription tier is unknown (official quota-config and billing did not resolve a plan)"
-		result.ErrorCode = aliyunErrTierUnknown
-		return result, nil
-	}
-	snapshot.PlanName = planName
-	snapshot.MonthlyCredit = monthlyCredit
-	snapshot.FiveHourCredit = fiveHourCredit
-	snapshot.DataSource = "official_quota_config"
-
-	// 3) 个人版的已用百分比与重置时间：官方 usage 接口（**只认控制台登录态**）。
+	// 2) 个人版：官方 usage 接口（**只认控制台登录态**）一次给出四个官方原值。
 	cookie := strings.TrimSpace(account.GetCredential("console_cookie"))
 	secToken := strings.TrimSpace(account.GetCredential("console_sec_token"))
 	if cookie == "" {
+		// 没有 Cookie 就读不到官方用量：失败关闭，不落快照、不返回任何部分数据。
 		result.Error = "official aliyun usage api requires a console session; " +
 			"configure console_cookie for this account to read used credits"
 		result.ErrorCode = aliyunErrConsoleCookieRequired
-		// 仍然把已确认的官方档位与总额度落快照（这几个数字是官方的，不是猜的）。
-		snapshot.RemainingCredit = monthlyCredit
-		if err := s.aliyunPersistSnapshot(ctx, account, snapshot, result); err != nil {
-			return result, err
-		}
-		result.AliyunUsage = &snapshot
-		result.PlanLevel = planName
-		result.Tiers = []CNQuotaTier{{
-			Window:  "monthly",
-			ResetAt: snapshot.ResetAt,
-		}}
 		return result, nil
 	}
 	usages, usageErr := s.aliyunFetchOfficialPersonalUsage(ctx, account, cookie, secToken)
@@ -560,101 +342,19 @@ func (s *CNProviderQuotaService) aliyunProbeTokenPlan(ctx context.Context, accou
 		return result, nil
 	}
 	monthlyUsage, hasMonthly := aliyunPickPersonalUsage(usages, "per1Month")
-	if hasMonthly {
-		// 官方给的是百分比；乘官方 quota-config 的月额度得到官方口径的已用 Credits。
-		snapshot.UsedPercent = monthlyUsage.UsedPercent * 100
-		snapshot.UsedCredit = monthlyUsage.UsedPercent * monthlyCredit
-		snapshot.RemainingCredit = monthlyCredit - snapshot.UsedCredit
-		snapshot.ResetAt = monthlyUsage.ResetAt
-	} else {
-		result.Error = "aliyun official usage api returned no monthly window"
+	if !hasMonthly {
+		// 月窗口四字段不齐时解析器不产出该窗口 ⇒ 失败关闭，不落零值快照。
+		result.Error = "aliyun official usage api returned no complete monthly window"
 		result.ErrorCode = aliyunErrQuotaUnavailable
 		return result, nil
 	}
-	if snapshot.RemainingCredit < 0 {
-		snapshot.RemainingCredit = 0
-	}
+	// 四个数字全部取官方原值；百分比 0-1 → 0-100 是快照给进度条的边界契约。
+	snapshot.MonthlyCredit = monthlyUsage.TotalCredits
+	snapshot.UsedCredit = monthlyUsage.UsedCredits
+	snapshot.UsedPercent = monthlyUsage.UsedPercent * 100
+	snapshot.ResetAt = monthlyUsage.ResetAt
+	snapshot.DataSource = "official_usage"
 	return s.aliyunFinishProbe(ctx, account, result, snapshot)
-}
-
-// aliyunResolvePersonalTier 定档位与官方额度（零计算）。
-//
-// 口径：
-//   - 官方 quota-config 的档位表给出各档的**官方额度**（月额度 + 5 小时窗口额度）；
-//   - 官方档位表本身不含价格，所以用「官方账单金额 → 官方档位」的官方公布对应关系
-//     定位档位名，再回官方 quota-config 取该档的官方额度；
-//   - 月初当月账单尚未出齐（金额不足最低档）时，回退用上个月完整套餐费定档
-//     （档位额度来自 quota-config，与月份无关）。
-//
-// 返回：档位名、月度 Credits、5 小时窗口 Credits（任一为 0 表示没取到）。
-func (s *CNProviderQuotaService) aliyunResolvePersonalTier(
-	ctx context.Context,
-	account *Account,
-	signer *aliyunACS3Signer,
-	host string,
-	tierTable aliyunOfficialTierQuotaTable,
-	tierErr error,
-) (string, float64, float64) {
-	if tierErr != nil || len(tierTable) == 0 {
-		return "", 0, 0
-	}
-	now := time.Now().In(aliyunTokenPlanLoc())
-	billMonth := now.Format("2006-01")
-	fee, _, err := s.aliyunFetchSubscriptionFee(ctx, account, signer, host, billMonth)
-	if err != nil {
-		slog.Warn("aliyun_billing_read_failed", "account_id", account.ID, "error", err)
-		return "", 0, 0
-	}
-	name, found := aliyunTierNameByOfficialFee(fee)
-	if !found {
-		// 月初当月账单尚未出齐（金额不足最低档 39 元），回退读上个月完整套餐费定档。
-		// 用「当月 1 号减一天」取上个月，避开 AddDate(0,-1,0) 在 31 号会落到当月的坑。
-		// 档位额度来自 quota-config，与月份无关，沿用同一张 tierTable。
-		prevMonth := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location()).AddDate(0, 0, -1)
-		prevBillMonth := prevMonth.Format("2006-01")
-		prevFee, _, prevErr := s.aliyunFetchSubscriptionFee(ctx, account, signer, host, prevBillMonth)
-		if prevErr != nil {
-			slog.Warn("aliyun_billing_read_failed", "account_id", account.ID,
-				"bill_month", prevBillMonth, "error", prevErr)
-			return "", 0, 0
-		}
-		fee = prevFee
-		billMonth = prevBillMonth
-		name, found = aliyunTierNameByOfficialFee(fee)
-		if !found {
-			return "", 0, 0
-		}
-		slog.Info("aliyun_tier_fell_back_to_previous_bill_month",
-			"account_id", account.ID, "bill_month", billMonth, "plan_name", name)
-	}
-	quota, ok := aliyunTierQuotaByName(tierTable, name)
-	if !ok || quota.MonthlyCredits <= 0 {
-		return "", 0, 0
-	}
-	return quota.PlanName, quota.MonthlyCredits, quota.FiveHourCredits
-}
-
-// aliyunTierNameByOfficialFee 用官方账单金额定位官方档位名。
-//
-// 口径：官方《Token Plan 个人版订阅与权益》给出的档位与月费：
-//
-//	Lite 39 元 / Essential 79 元 / Standard 139 元 / Pro 312 元
-//
-// 金额来自官方 billing/overview（套餐费），档位名与月额度来自官方 quota-config。
-// 这不是"猜"——两边都是官方数据，金额↔档位是官方公布的对应关系。
-func aliyunTierNameByOfficialFee(fee float64) (string, bool) {
-	switch {
-	case fee >= 312:
-		return "pro", true
-	case fee >= 139:
-		return "standard", true
-	case fee >= 79:
-		return "essential", true
-	case fee >= 39:
-		return "lite", true
-	default:
-		return "", false
-	}
 }
 
 // aliyunPickPersonalUsage 从官方窗口里挑一个（按窗口名精确匹配）。

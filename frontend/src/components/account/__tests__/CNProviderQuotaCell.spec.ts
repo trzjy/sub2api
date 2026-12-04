@@ -108,23 +108,23 @@ describe('CNProviderQuotaCell', () => {
   // ⇒ 爹点了按钮格子纹丝不动，必须手动刷新整个列表才变。修法是探测结果把同一份
   // 快照带回来（result.aliyun_usage），前端优先用它渲染。
   //
-  // 口径（2026-11-26 改为「读官方数据」）：主显示是**官方月额度**与**官方已用百分比**，
-  // Credits 数只是参考（个人版那个数是官方百分比 × 官方档位上限折算出来的）。
+  // 口径（后端简化后）：数字直接取官方 usage 接口原值（总额度 197967 /
+  // 已用 47599.53 / 百分比 24.04%，0-100 口径），不再做账单定档位折算。
   it('renders aliyun official quota and used percent from the probe result immediately', async () => {
     queryQuota.mockResolvedValue({
       success: true,
       provider: 'aliyun',
       aliyun_usage: {
         plan_name: 'Standard',
-        monthly_credit: 80000,
-        used_credit: 1234.5,
-        remaining_credit: 78765.5,
-        used_percent: 1.5431,
+        monthly_credit: 197967,
+        used_credit: 47599.53,
+        remaining_credit: 150367.47,
+        used_percent: 24.04,
         five_hour_credit: 3000,
         reset_at: '2026-12-01T00:00:00+08:00',
         exhausted: false,
         pool_account_count: 3,
-        data_source: 'official_quota_config',
+        data_source: 'official_usage',
         fetched_at: new Date().toISOString()
       }
     })
@@ -133,12 +133,12 @@ describe('CNProviderQuotaCell', () => {
 
     const detail = wrapper.get('[data-test="cn-provider-quota-aliyun-detail"]')
     expect(detail.text()).toContain('Standard')
-    // 官方月额度（quota-config 的 monthly）
-    expect(detail.text()).toContain('80,000')
+    // 官方月额度（usage 接口原值）
+    expect(detail.text()).toContain('197,967')
     // 官方已用百分比（usage 接口原值，一位小数）
-    expect(detail.text()).toContain('1.5%')
-    // Credits 数作为参考值保留（个人版是官方百分比 × 官方档位上限折算）
-    expect(detail.text()).toContain('1,234.5')
+    expect(detail.text()).toContain('24.0%')
+    // Credits 数作为参考值保留（formatCredits 保留一位小数）
+    expect(detail.text()).toContain('47,599.5')
     // 共享额度池提示（同一订阅拆成 3 个账号）
     expect(wrapper.get('[data-test="cn-provider-quota-aliyun-pool"]').text()).toContain('3')
   })
@@ -152,15 +152,15 @@ describe('CNProviderQuotaCell', () => {
       provider: 'aliyun',
       aliyun_usage: {
         plan_name: 'standard',
-        monthly_credit: 80000,
-        used_credit: 1234.5,
-        remaining_credit: 78765.5,
-        used_percent: 1.5431,
+        monthly_credit: 197967,
+        used_credit: 47599.53,
+        remaining_credit: 150367.47,
+        used_percent: 24.04,
         five_hour_credit: 3000,
         reset_at: '2026-12-01T00:00:00+08:00',
         exhausted: false,
         pool_account_count: 1,
-        data_source: 'official_quota_config',
+        data_source: 'official_usage',
         fetched_at: new Date().toISOString()
       }
     })
@@ -185,9 +185,9 @@ describe('CNProviderQuotaCell', () => {
       provider: 'aliyun',
       aliyun_usage: {
         plan_name: 'Standard',
-        monthly_credit: 80000,
+        monthly_credit: 197967,
         used_credit: 0,
-        remaining_credit: 80000,
+        remaining_credit: 197967,
         used_percent: 0,
         exhausted: false,
         fetched_at: new Date().toISOString()
@@ -199,8 +199,8 @@ describe('CNProviderQuotaCell', () => {
     await flushPromises()
 
     const detail = wrapper.get('[data-test="cn-provider-quota-aliyun-detail"]')
-    // 官方月额度仍然要显示（这是官方 quota-config 给的）
-    expect(detail.text()).toContain('80,000')
+    // 官方月额度仍然要显示（这是官方 usage 接口原值）
+    expect(detail.text()).toContain('197,967')
     // 百分比不该凭空出现
     expect(detail.text()).not.toContain('0.0%')
   })

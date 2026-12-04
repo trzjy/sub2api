@@ -4,11 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -22,8 +20,8 @@ import (
 //
 // 覆盖三块：
 //  1. 签名：ACS3（HMAC-SHA256）。**全站只有这一套签名**（老 RPC 签名已删）。
-//  2. 官方响应解析：团队席位额度、个人版档位配额表、个人版用量窗口。
-//  3. 口径辅助：base_url 识别、额度池归组键、订阅月区间、错误码、快照序列化。
+//  2. 官方响应解析：团队席位额度、个人版用量窗口四字段（含缺字段失败关闭）。
+//  3. 口径辅助：base_url 识别、额度池归组键、错误码、快照序列化、失败关闭不落快照。
 
 // ---------------------------------------------------------------- 签名
 
@@ -145,48 +143,9 @@ func TestAliyunParseOfficialSeatQuotaReadsOfficialRemaining(t *testing.T) {
 	require.Equal(t, int64(1790920800000), item.Get("SeatRefreshTime").Int())
 }
 
-func TestAliyunParseOfficialTierQuotaTable(t *testing.T) {
-	// 官方 quota-config 实测响应（原样）。
-	body := []byte(`{
-	  "code": "200",
-	  "data": {
-	    "DataV2": {
-	      "ret": ["SUCCESS::接口调用成功"],
-	      "data": {
-	        "msg": "Success.",
-	        "code": "SUCCESS",
-	        "data": {
-	          "standard": { "five_hour": 3000.0, "monthly": 80000.0 },
-	          "addon_quota": { "extrabundle": 20000.0 },
-	          "lite": { "five_hour": 700.0, "monthly": 20000.0 },
-	          "pro": { "five_hour": 12000.0, "monthly": 200000.0 },
-	          "essential": { "five_hour": 1800.0, "monthly": 45000.0 }
-	        }
-	      }
-	    },
-	    "success": true
-	  }
-	}`)
-	table := aliyunParseOfficialTierQuotaTable(body)
-	require.Len(t, table, 5)
-
-	standard, ok := aliyunTierQuotaByName(table, "standard")
-	require.True(t, ok)
-	require.Equal(t, float64(80000), standard.MonthlyCredits)
-	require.Equal(t, float64(3000), standard.FiveHourCredits)
-
-	// Standard 档官方 monthly=80000，与账单 139 元套餐完全对应（档位识别口径正确）。
-	lite, ok := aliyunTierQuotaByName(table, "lite")
-	require.True(t, ok)
-	require.Equal(t, float64(20000), lite.MonthlyCredits)
-
-	addon, ok := aliyunTierQuotaByName(table, "addon_quota")
-	require.True(t, ok)
-	require.Equal(t, float64(20000), addon.AddonCredits)
-}
-
 func TestAliyunParseOfficialPersonalUsage(t *testing.T) {
-	// 官方个人版 usage 返回的字段族：per{N}{Hour|Day|Week|Month}Percentage + ...ResetTime。
+	// 官方个人版 usage 实测值（2026-12-04，控制台 Cookie 登录态）：
+	// per1MonthTotalCredits=197967 / UsedCredits=47599.53 / Percentage=0.2404 / ResetTime。
 	body := []byte(`{
 	  "code": "200",
 	  "data": {
@@ -197,7 +156,9 @@ func TestAliyunParseOfficialPersonalUsage(t *testing.T) {
 	        "data": {
 	          "per5HourPercentage": 0.12,
 	          "per5HourResetTime": 1788328800000,
-	          "per1MonthPercentage": 0.34,
+	          "per1MonthPercentage": 0.2404,
+	          "per1MonthUsedCredits": 47599.53,
+	          "per1MonthTotalCredits": 197967,
 	          "per1MonthResetTime": 1790920800000
 	        }
 	      }
@@ -210,7 +171,9 @@ func TestAliyunParseOfficialPersonalUsage(t *testing.T) {
 
 	monthly, ok := aliyunPickPersonalUsage(usages, "per1Month")
 	require.True(t, ok)
-	require.InDelta(t, 0.34, monthly.UsedPercent, 1e-9)
+	require.InDelta(t, 0.2404, monthly.UsedPercent, 1e-9)
+	require.InDelta(t, 47599.53, monthly.UsedCredits, 1e-9)
+	require.Equal(t, float64(197967), monthly.TotalCredits)
 	require.Equal(t, time.UnixMilli(1790920800000).UTC().Format(time.RFC3339), monthly.ResetAt)
 
 	fiveHour, ok := aliyunPickPersonalUsage(usages, "per5Hour")
@@ -220,6 +183,30 @@ func TestAliyunParseOfficialPersonalUsage(t *testing.T) {
 	// 没有的窗口要能明确区分（不能返回零值冒充有数据）。
 	_, ok = aliyunPickPersonalUsage(usages, "perWeek")
 	require.False(t, ok)
+}
+
+// 月窗口是快照的唯一数据源：四个字段缺任意一个都不产出该窗口，
+// 上层据此失败关闭，绝不落一个带零值的假快照。
+func TestAliyunParseOfficialPersonalUsageMonthlyRequiresAllFourFields(t *testing.T) {
+	const full = `{"data":{"data":{"per1MonthPercentage":0.2404,"per1MonthUsedCredits":47599.53,"per1MonthTotalCredits":197967,"per1MonthResetTime":1790920800000}}}`
+	cases := []struct {
+		name   string
+		remove string
+	}{
+		{"missing_percentage", `"per1MonthPercentage":0.2404,`},
+		{"missing_used_credits", `"per1MonthUsedCredits":47599.53,`},
+		{"missing_total_credits", `"per1MonthTotalCredits":197967,`},
+		{"missing_reset_time", `,"per1MonthResetTime":1790920800000`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			body := strings.Replace(full, c.remove, "", 1)
+			usages := aliyunParseOfficialPersonalUsage([]byte(body))
+			_, ok := aliyunPickPersonalUsage(usages, "per1Month")
+			require.False(t, ok, "月窗口缺字段时不应产出")
+			require.Empty(t, usages)
+		})
+	}
 }
 
 // 回归测试：官方把每个窗口拆成 Percentage 与 ResetTime 两个平级字段，
@@ -235,6 +222,8 @@ func TestAliyunParseOfficialPersonalUsageKeepsPercentAndResetIndependent(t *test
 	      "data": {
 	        "data": {
 	          "per1MonthPercentage": 0.015,
+	          "per1MonthUsedCredits": 2969.505,
+	          "per1MonthTotalCredits": 197967,
 	          "per1MonthResetTime": 1790920800000,
 	          "perWeekResetTime": 1791525600000
 	        }
@@ -261,12 +250,15 @@ func TestAliyunParseOfficialPersonalUsageKeepsPercentAndResetIndependent(t *test
 // 回归测试：官方百分比为 0（窗口存在且确实没用量）时，
 // 不能因为"值是 0"就把这个窗口整个丢掉。
 func TestAliyunParseOfficialPersonalUsageKeepsZeroPercentWindow(t *testing.T) {
-	body := []byte(`{"data":{"data":{"per1MonthPercentage":0,"per1MonthResetTime":1790920800000}}}`)
+	// 真实零用量是合法值：Percentage/UsedCredits 都是 0，但不能当成"字段缺失"丢掉窗口。
+	body := []byte(`{"data":{"data":{"per1MonthPercentage":0,"per1MonthUsedCredits":0,"per1MonthTotalCredits":197967,"per1MonthResetTime":1790920800000}}}`)
 	usages := aliyunParseOfficialPersonalUsage(body)
 	require.Len(t, usages, 1)
 	monthly, ok := aliyunPickPersonalUsage(usages, "per1Month")
 	require.True(t, ok)
 	require.InDelta(t, 0, monthly.UsedPercent, 1e-9)
+	require.InDelta(t, 0, monthly.UsedCredits, 1e-9)
+	require.Equal(t, float64(197967), monthly.TotalCredits)
 	require.NotEmpty(t, monthly.ResetAt)
 }
 
@@ -302,27 +294,6 @@ func TestAliyunQuotaPoolKey(t *testing.T) {
 		"不同 AK 主体必须是不同额度池")
 }
 
-func TestAliyunTierNameByOfficialFee(t *testing.T) {
-	// 官方公布的档位与月费：Lite 39 / Essential 79 / Standard 139 / Pro 312。
-	cases := []struct {
-		fee   float64
-		want  string
-		found bool
-	}{
-		{39, "lite", true},
-		{79, "essential", true},
-		{139, "standard", true},
-		{312, "pro", true},
-		{139.00, "standard", true},
-		{10, "", false},
-	}
-	for _, c := range cases {
-		got, ok := aliyunTierNameByOfficialFee(c.fee)
-		require.Equal(t, c.found, ok, "fee=%v", c.fee)
-		require.Equal(t, c.want, got, "fee=%v", c.fee)
-	}
-}
-
 func TestIsAliyunTokenPlanBaseURL(t *testing.T) {
 	require.True(t, isAliyunTokenPlanBaseURL("https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"))
 	require.True(t, isAliyunTokenPlanBaseURL("https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"))
@@ -334,24 +305,6 @@ func TestIsAliyunTokenPlanBaseURL(t *testing.T) {
 	// 相似域名不算（精确匹配）。
 	require.False(t, isAliyunTokenPlanBaseURL("https://evil-token-plan.cn-beijing.maas.aliyuncs.com/v1"))
 	require.False(t, isAliyunTokenPlanBaseURL(""))
-}
-
-func TestAliyunSubscriptionMonthRange(t *testing.T) {
-	loc := aliyunTokenPlanLoc()
-	// 锚点 19 日，now 在 26 日 ⇒ 本期从 19 日到下月 19 日。
-	now := time.Date(2026, 11, 26, 12, 0, 0, 0, loc)
-	start, end := aliyunSubscriptionMonthRange(now, 19)
-	require.Equal(t, 19, start.Day())
-	require.Equal(t, time.November, start.Month())
-	require.Equal(t, time.December, end.Month())
-	require.Equal(t, 19, end.Day())
-
-	// now 在锚点之前 ⇒ 本期是上个月开始的那一期。
-	early := time.Date(2026, 11, 5, 12, 0, 0, 0, loc)
-	start2, end2 := aliyunSubscriptionMonthRange(early, 19)
-	require.Equal(t, time.October, start2.Month())
-	require.Equal(t, 19, start2.Day())
-	require.Equal(t, time.November, end2.Month())
 }
 
 func TestAliyunIsInsufficientQuota(t *testing.T) {
@@ -368,8 +321,6 @@ func TestAliyunErrorCodesAreStable(t *testing.T) {
 		aliyunErrBadEndpoint,
 		aliyunErrHostUnresolvable,
 		aliyunErrQuotaUnavailable,
-		aliyunErrBillingUnavailable,
-		aliyunErrTierUnknown,
 		aliyunErrPoolResolveFailed,
 		aliyunErrUsageStatsUnavailable,
 		aliyunErrConsoleCookieRequired,
@@ -393,7 +344,7 @@ func TestAliyunSnapshotSerializesForFrontend(t *testing.T) {
 		ResetAt:          "2026-12-19T00:00:00Z",
 		Exhausted:        false,
 		PoolAccountCount: 3,
-		DataSource:       "official_quota_config",
+		DataSource:       "official_usage",
 		FetchedAt:        "2026-11-26T12:00:00Z",
 	}
 	raw, err := json.Marshal(snap)
@@ -404,7 +355,7 @@ func TestAliyunSnapshotSerializesForFrontend(t *testing.T) {
 	require.Equal(t, float64(1234.5), obj.Get("used_credit").Float())
 	require.Equal(t, float64(78765.5), obj.Get("remaining_credit").Float())
 	require.Equal(t, "2026-12-19T00:00:00Z", obj.Get("reset_at").String())
-	require.Equal(t, "official_quota_config", obj.Get("data_source").String())
+	require.Equal(t, "official_usage", obj.Get("data_source").String())
 	require.Equal(t, int64(3), obj.Get("pool_account_count").Int())
 }
 
@@ -479,150 +430,67 @@ func TestAliyunRetryOnTransientGivesUpAfterAttempts(t *testing.T) {
 	require.Equal(t, 2, calls)
 }
 
-func TestAliyunBillingResponseShapeIsOfficial(t *testing.T) {
-	// 官方 billing/overview 的真实响应形状（2026-11-26 生产实测）：
-	// {"data":{"pretaxAmount":"139.00","groups":[{"name":"sfm_tokenplansolo_public_cn",
-	//   "amount":"139.00","articleCodes":["sfm_tokenplansolo_public_cn"]}],...}}
-	// 这条锁住解析口径：金额取 groups[].amount，solo 商品码取 articleCodes[]。
-	body := []byte(`{"data":{"pretaxAmount":"139.00","groups":[{"name":"sfm_tokenplansolo_public_cn",` +
-		`"amount":"139.00","articleCodes":["sfm_tokenplansolo_public_cn"],"key":"sfm_tokenplansolo_public_cn",` +
-		`"percentage":"1.000000"}],"totalAmount":"139.00","currency":"CNY","taxAmount":"0.00"}}`)
-	require.Equal(t, "139.00", gjson.GetBytes(body, "data.pretaxAmount").String())
+// ---------------------------------------------------------------- 失败关闭
 
-	fee := 0.0
-	isSolo := false
-	for _, group := range gjson.GetBytes(body, "data.groups").Array() {
-		if amount := group.Get("amount"); amount.Exists() {
-			parsed, perr := strconv.ParseFloat(amount.String(), 64)
-			require.NoError(t, perr)
-			fee += parsed
-		}
-		for _, code := range group.Get("articleCodes").Array() {
-			if strings.EqualFold(code.String(), aliyunTokenPlanSoloProductCode) {
-				isSolo = true
-			}
-		}
-	}
-	require.Equal(t, 139.00, fee)
-	require.True(t, isSolo, "个人版商品码必须被认出来")
-	// 139 元 ⇒ 官方公布的 Standard 档。
-	name, found := aliyunTierNameByOfficialFee(fee)
-	require.True(t, found)
-	require.Equal(t, "standard", name)
+// aliyunProbeAccountRepoStub 记录 UpdateExtra 调用，验证失败关闭时不落快照。
+type aliyunProbeAccountRepoStub struct {
+	AccountRepository
+	updateExtraCalls int
 }
 
-// ---------------------------------------------------------------- 月初账单回退定档
+func (r *aliyunProbeAccountRepoStub) ListActive(context.Context) ([]Account, error) {
+	return nil, nil
+}
 
-// aliyunBillingMonthStub 按 billMonth 返回官方账单金额，并记录实际请求的月份序列。
-// 嵌入 HTTPUpstream 只凑齐 DoWithTLS（探测链只走 Do）。
-type aliyunBillingMonthStub struct {
+func (r *aliyunProbeAccountRepoStub) UpdateExtra(context.Context, int64, map[string]any) error {
+	r.updateExtraCalls++
+	return nil
+}
+
+// aliyunProbeUpstreamStub 让团队席位版探测拿到 {"Success":true}（无 Data.Items ⇒ 走个人版分支），
+// 并记录请求数，验证个人版失败关闭时不会去打 billing/quota-config/usage。
+type aliyunProbeUpstreamStub struct {
 	HTTPUpstream
-	feeByMonth   map[string]float64
-	calledMonths []string
+	calls int
 }
 
-func (u *aliyunBillingMonthStub) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
-	month := req.URL.Query().Get("billMonth")
-	u.calledMonths = append(u.calledMonths, month)
-	fee, ok := u.feeByMonth[month]
-	if !ok {
-		return &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+func (u *aliyunProbeUpstreamStub) Do(*http.Request, string, int64, int) (*http.Response, error) {
+	u.calls++
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(strings.NewReader(`{"Success":true}`)),
+	}, nil
+}
+
+func TestAliyunProbeTokenPlanNoCookieDoesNotPersist(t *testing.T) {
+	repo := &aliyunProbeAccountRepoStub{}
+	upstream := &aliyunProbeUpstreamStub{}
+	svc := &CNProviderQuotaService{
+		accountRepo:  repo,
+		httpUpstream: upstream,
+		cfg:          &config.Config{},
 	}
-	body := fmt.Sprintf(`{"data":{"groups":[{"amount":"%.2f","articleCodes":["sfm_tokenplansolo_public_cn"]}]}}`, fee)
-	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
-}
-
-// aliyunCurrentAndPreviousBillMonth 返回当前账单月与上一个账单月
-// （用「当月 1 号减一天」取上月，与被测实现一致）。
-func aliyunCurrentAndPreviousBillMonth() (string, string) {
-	now := time.Now().In(aliyunTokenPlanLoc())
-	current := now.Format("2006-01")
-	previous := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location()).
-		AddDate(0, 0, -1).Format("2006-01")
-	return current, previous
-}
-
-// aliyunResolverTestFixture 构造只依赖 stub 上游的定档器与官方档位表。
-func aliyunResolverTestFixture(stub *aliyunBillingMonthStub) (*CNProviderQuotaService, *Account, *aliyunACS3Signer, aliyunOfficialTierQuotaTable) {
-	svc := &CNProviderQuotaService{httpUpstream: stub, cfg: &config.Config{}}
-	account := &Account{ID: 1012, Concurrency: 1, Credentials: map[string]any{}}
-	signer := &aliyunACS3Signer{AccessKeyID: "ak", AccessKeySecret: "sk"}
-	table := aliyunOfficialTierQuotaTable{
-		"standard": {PlanName: "standard", MonthlyCredits: 80000, FiveHourCredits: 3000},
-		"pro":      {PlanName: "pro", MonthlyCredits: 200000, FiveHourCredits: 12000},
+	account := &Account{
+		ID:          1012,
+		Type:        AccountTypeAPIKey,
+		Concurrency: 1,
+		Credentials: map[string]any{
+			"base_url":   "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+			"access_key": "ak",
+			"secret_key": "sk",
+		},
 	}
-	return svc, account, signer, table
-}
 
-func TestAliyunResolvePersonalTier_FallsBackToPreviousMonthOnMonthStart(t *testing.T) {
-	// 月初当月账单金额只有 10 元（不足最低档 39），上月完整套餐费 139 元 ⇒ Standard。
-	// 额度仍取官方 quota-config，与月份无关。
-	current, previous := aliyunCurrentAndPreviousBillMonth()
-	stub := &aliyunBillingMonthStub{feeByMonth: map[string]float64{
-		current:  10,
-		previous: 139,
-	}}
-	svc, account, signer, table := aliyunResolverTestFixture(stub)
-
-	name, monthly, fiveHour := svc.aliyunResolvePersonalTier(
-		context.Background(), account, signer, "modelstudio.cn-beijing.aliyuncs.com", table, nil)
-
-	require.Equal(t, "standard", name)
-	require.Equal(t, float64(80000), monthly)
-	require.Equal(t, float64(3000), fiveHour)
-	require.Equal(t, []string{current, previous}, stub.calledMonths,
-		"当月匹配失败才回退读上月，顺序必须是当月→上月")
-}
-
-func TestAliyunResolvePersonalTier_CurrentMonthFeeSkipsPreviousMonth(t *testing.T) {
-	// 当月 139 元足以定 Standard；上月故意给 312 元（Pro）做反证：
-	// 一旦多读一次上月，结果会变成 Pro 且调用序列会多一项。
-	current, previous := aliyunCurrentAndPreviousBillMonth()
-	stub := &aliyunBillingMonthStub{feeByMonth: map[string]float64{
-		current:  139,
-		previous: 312,
-	}}
-	svc, account, signer, table := aliyunResolverTestFixture(stub)
-
-	name, monthly, _ := svc.aliyunResolvePersonalTier(
-		context.Background(), account, signer, "modelstudio.cn-beijing.aliyuncs.com", table, nil)
-
-	require.Equal(t, "standard", name)
-	require.Equal(t, float64(80000), monthly)
-	require.Equal(t, []string{current}, stub.calledMonths, "当月已匹配，不应多调一次上月接口")
-}
-
-func TestAliyunResolvePersonalTier_UnknownWhenBothMonthsBelowLowestTier(t *testing.T) {
-	// 当月和上月金额都匹配不到档位 ⇒ 维持 tier unknown（空档位名）。
-	current, previous := aliyunCurrentAndPreviousBillMonth()
-	stub := &aliyunBillingMonthStub{feeByMonth: map[string]float64{
-		current:  10,
-		previous: 20,
-	}}
-	svc, account, signer, table := aliyunResolverTestFixture(stub)
-
-	name, monthly, fiveHour := svc.aliyunResolvePersonalTier(
-		context.Background(), account, signer, "modelstudio.cn-beijing.aliyuncs.com", table, nil)
-
-	require.Empty(t, name)
-	require.Zero(t, monthly)
-	require.Zero(t, fiveHour)
-	require.Equal(t, []string{current, previous}, stub.calledMonths)
-}
-
-func TestAliyunResolvePersonalTier_PreviousMonthReadErrorKeepsTierUnknown(t *testing.T) {
-	// 上月账单金额为 0 ⇒ aliyunFetchSubscriptionFee 返回 error，不能被当成档位未知前的静默。
-	current, previous := aliyunCurrentAndPreviousBillMonth()
-	stub := &aliyunBillingMonthStub{feeByMonth: map[string]float64{
-		current:  10,
-		previous: 0,
-	}}
-	svc, account, signer, table := aliyunResolverTestFixture(stub)
-
-	name, monthly, _ := svc.aliyunResolvePersonalTier(
-		context.Background(), account, signer, "modelstudio.cn-beijing.aliyuncs.com", table, nil)
-
-	require.Empty(t, name)
-	require.Zero(t, monthly)
-	require.Equal(t, []string{current, previous}, stub.calledMonths)
+	result, err := svc.aliyunProbeTokenPlan(context.Background(), account)
+	require.NoError(t, err)
+	require.Equal(t, aliyunErrConsoleCookieRequired, result.ErrorCode)
+	require.NotEmpty(t, result.Error)
+	require.Nil(t, result.AliyunUsage, "失败关闭不能返回个人版快照")
+	require.Nil(t, result.Snapshot)
+	require.False(t, result.Persisted)
+	require.Empty(t, result.PlanLevel)
+	require.Empty(t, result.Tiers)
+	require.Zero(t, repo.updateExtraCalls, "没配 Cookie 不能落任何快照")
+	require.Equal(t, 1, upstream.calls,
+		"失败关闭前只应打一次席位探测，不得请求 billing/quota-config/usage")
 }

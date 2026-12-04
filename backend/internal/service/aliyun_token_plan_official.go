@@ -44,36 +44,30 @@ import (
 //     - OpenAPI 侧：GetSubscriptionStats 返回 {"Success":true} 但**无 Data**；
 //       GetSubscriptionSeatDetails / ListSubscriptionSharedPackages 均 Total 0
 //       （个人版没有席位）；GetTokenPlanAccountDetail 只有账号与组织信息，无额度字段。
-//     - Console 网关侧：官方 CLI（bailian-cli）源码里的个人版三接口
-//       zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/{usage,subscription,quota-config}
-//       声明 auth=console，需要**浏览器登录态（Cookie + sec_token）**。
-//       实测：用 AK/SK 换来的 CLI token（GenerateCLIAccessToken）打这三个接口一律
+//     - Console 网关侧：官方 CLI（bailian-cli）源码里的个人版 usage 接口
+//       zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/usage 声明 auth=console，
+//       需要**浏览器登录态（Cookie + sec_token）**。
+//       实测：用 AK/SK 换来的 CLI token 打这个接口一律
 //       `BailianGateway.Team.NotAuthorised`；用 sk-sp- Key 各种放法一律
 //       `BailianGateway.Login.NotLogined`；**官方 CLI 自身**（bl usage token-plan /
 //       bl console call --api .../personal/api/v2/usage）用同一对 AK/SK 走同一条路，
 //       得到完全相同的错误码 ⇒ 这是官方对 RAM 子账号的既定限制，不是实现问题。
-//     - 唯一用 AK/SK 就能读通的是 **quota-config**（静态档位配额表），它给出各档位的
-//       官方额度总量（standard.monthly=80000 等），可用来**零计算**确定档位与总额度。
 //
 // 因此本文件的职责边界：
 //   - 团队席位版：AK/SK 直读官方剩余额度与重置时间（首选路径，零计算）。
-//   - 个人版：AK/SK 直读官方 quota-config 档位配额表 + 账单金额定档；
-//     **已用百分比**只有在账号配了百炼控制台 Cookie 时才能从官方 usage 接口读到。
-//   - 任何情况下都不做「用本仓调用日志 × 官方单价表」的自算。
+//   - 个人版：账号配了百炼控制台 Cookie 时，从官方 usage 接口直接读取
+//     总额度、已用额度、已用百分比与重置时间四个原值；没配 Cookie 则失败关闭。
+//   - 任何情况下都不做「用本仓调用日志 × 官方单价表」的自算，也不做账单定档位。
 
 const (
 	// aliyunModelStudioVersion 是订阅与用量 OpenAPI 的版本号（唯一公开版本）。
 	aliyunModelStudioVersion = "2026-02-10"
-	// aliyunTokenPlanSoloProductCode 是个人版 solo 的商品码（账单里也是它）。
-	aliyunTokenPlanSoloProductCode = "sfm_tokenplansolo_public_cn"
 	// aliyunConsoleQuotaHost 是个人版额度接口所在的主机（百炼 CLI 与 CodexBar 均用它）。
 	aliyunConsoleQuotaHost = "bailian-cs.console.aliyun.com"
 	// aliyunConsoleDashboardHost 是百炼控制台源站（Origin/Referer 要指它）。
 	aliyunConsoleDashboardHost = "bailian.console.aliyun.com"
 	// aliyunConsolePersonalUsageAPI 是官方 CLI 源码里的个人版用量接口名。
 	aliyunConsolePersonalUsageAPI = "zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/usage"
-	// aliyunConsolePersonalQuotaConfigAPI 是官方 CLI 源码里的个人版档位配额接口名。
-	aliyunConsolePersonalQuotaConfigAPI = "zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/quota-config"
 )
 
 // aliyunACS3Signer 实现阿里云 OpenAPI V3 的 ACS3-HMAC-SHA256 签名。
@@ -373,187 +367,6 @@ func (s *CNProviderQuotaService) aliyunFetchOfficialSeatQuota(
 	return quota, nil
 }
 
-// aliyunOfficialTierQuota 是官方档位配额（来自 quota-config，官方给的总配额）。
-type aliyunOfficialTierQuota struct {
-	// PlanName 是档位名（standard / lite / essential / pro）。
-	PlanName string
-	// MonthlyCredits 是官方档位表的每月额度。
-	MonthlyCredits float64
-	// FiveHourCredits 是官方档位表的 5 小时窗口额度。
-	FiveHourCredits float64
-	// AddonCredits 是官方档位表里附加包额度（无则 0）。
-	AddonCredits float64
-}
-
-// aliyunOfficialTierQuotaTable 是官方 quota-config 返回的各档位配额表。
-type aliyunOfficialTierQuotaTable map[string]aliyunOfficialTierQuota
-
-// aliyunParseOfficialTierQuotaTable 解析官方 quota-config 响应。
-//
-// 官方响应形态（2026-11-26 实测）：
-//
-//	{"standard":{"five_hour":3000.0,"monthly":80000.0},"lite":{"five_hour":700.0,
-//	 "monthly":20000.0},"essential":{...},"pro":{...},"addon_quota":{"extrabundle":20000.0}}
-func aliyunParseOfficialTierQuotaTable(body []byte) aliyunOfficialTierQuotaTable {
-	table := aliyunOfficialTierQuotaTable{}
-	root := gjson.ParseBytes(body)
-	// 响应可能裹在 data.DataV2.data.data 里，也可能直接就是档位表。
-	if v := root.Get("data.DataV2.data.data"); v.Exists() {
-		root = v
-	} else if v := root.Get("data.data"); v.Exists() {
-		root = v
-	}
-	root.ForEach(func(key, value gjson.Result) bool {
-		name := key.String()
-		if !value.IsObject() {
-			return true
-		}
-		quota := aliyunOfficialTierQuota{
-			PlanName:       name,
-			FiveHourCredits: value.Get("five_hour").Float(),
-			MonthlyCredits:  value.Get("monthly").Float(),
-		}
-		if name == "addon_quota" {
-			quota.AddonCredits = value.Get("extrabundle").Float()
-		}
-		table[name] = quota
-		return true
-	})
-	return table
-}
-
-// aliyunConsoleTierQuota 用 AK/SK 换 CLI token，再读官方 quota-config 档位配额表。
-//
-// 这是个人版唯一能用 AK/SK 读到的官方额度数据（静态表，不含已用量）。
-// 步骤（来自官方 CLI 源码 bailian-cli-core）：
-//  1. POST /modelstudio/cli/generateAccessToken（ACS3 签名）→ cliAccessToken
-//  2. POST https://bailian-cs.console.aliyun.com/cli/api.json（Bearer cliAccessToken）
-//     → api = zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/quota-config
-func (s *CNProviderQuotaService) aliyunConsoleTierQuota(
-	ctx context.Context,
-	account *Account,
-	signer *aliyunACS3Signer,
-	host string,
-) (aliyunOfficialTierQuotaTable, error) {
-	token, err := s.aliyunGenerateCLIAccessToken(ctx, account, signer, host)
-	if err != nil {
-		return nil, err
-	}
-	body, err := s.aliyunConsoleCall(ctx, account, aliyunConsolePersonalQuotaConfigAPI, token, nil)
-	if err != nil {
-		return nil, err
-	}
-	table := aliyunParseOfficialTierQuotaTable(body)
-	if len(table) == 0 {
-		return nil, fmt.Errorf("aliyun quota-config returned no tier table")
-	}
-	return table, nil
-}
-
-// aliyunGenerateCLIAccessToken 用 AK/SK 换控制台 CLI token（官方 OpenAPI）。
-func (s *CNProviderQuotaService) aliyunGenerateCLIAccessToken(
-	ctx context.Context,
-	account *Account,
-	signer *aliyunACS3Signer,
-	host string,
-) (string, error) {
-	status, body, err := s.aliyunCallOpenAPIv3(ctx, account, signer, host,
-		"GenerateCLIAccessToken", "/modelstudio/cli/generateAccessToken", nil, http.MethodPost)
-	if err != nil {
-		return "", err
-	}
-	if status != http.StatusOK {
-		return "", fmt.Errorf("aliyun GenerateCLIAccessToken http %d: %s",
-			status, truncate(strings.TrimSpace(string(body)), 240))
-	}
-	token := strings.TrimSpace(gjson.GetBytes(body, "cliAccessToken").String())
-	if token == "" {
-		return "", fmt.Errorf("aliyun GenerateCLIAccessToken returned no cliAccessToken")
-	}
-	return token, nil
-}
-
-// aliyunConsoleCall 打百炼控制台的 cli 网关（Bearer 令牌鉴权）。
-//
-// 形态与官方 CLI 完全一致：
-//   POST https://bailian-cs.console.aliyun.com/cli/api.json
-//        ?action=BroadScopeAspnGateway&product=sfm_bailian&api=<api名>
-//   Body: params={"Api":<api>,"V":"1.0","Data":{...,"cornerstoneParam":{...}}}&region=cn-beijing
-//   Header: Authorization: Bearer <console token>
-func (s *CNProviderQuotaService) aliyunConsoleCall(
-	ctx context.Context,
-	account *Account,
-	api string,
-	token string,
-	data map[string]any,
-) ([]byte, error) {
-	if s == nil || s.httpUpstream == nil {
-		return nil, fmt.Errorf("http upstream is not configured")
-	}
-	cornerstone := map[string]any{
-		"protocol":           "V2",
-		"console":            "ONE_CONSOLE",
-		"productCode":        "p_efm",
-		"switchUserType":     3,
-		"consoleSite":        "BAILIAN_ALIYUN",
-		"userNickName":       "",
-		"userPrincipalName": "",
-		"xsp_lang":           "en-US",
-	}
-	payload := map[string]any{}
-	for k, v := range data {
-		payload[k] = v
-	}
-	payload["cornerstoneParam"] = cornerstone
-	params, err := json.Marshal(map[string]any{"Api": api, "V": "1.0", "Data": payload})
-	if err != nil {
-		return nil, fmt.Errorf("marshal aliyun console params: %w", err)
-	}
-	form := url.Values{
-		"params": {string(params)},
-		"region": {aliyunTokenPlanRegionForHost(aliyunConsoleQuotaHost)},
-	}
-	targetURL := fmt.Sprintf("https://%s/cli/api.json?action=BroadScopeAspnGateway&product=sfm_bailian&api=%s",
-		aliyunConsoleQuotaHost, url.QueryEscape(api))
-	validatedURL, err := cnValidateProbeURL(s.cfg, targetURL)
-	if err != nil {
-		return nil, fmt.Errorf("aliyun console url rejected: %w", err)
-	}
-	proxyURL := s.resolveProxyURL(ctx, account)
-	// 网络层瞬时故障（connection reset / timeout）做有界退避重试：
-	// 阿里网关对短时间高频请求会 RST，一次抖动不该让整次探测失败。
-	// 业务错误（阿里返回的 4xx/5xx）不在重试范围 —— 那是答案不是故障。
-	status, body, err := aliyunRetryOnTransient(ctx, 3, func() (int, []byte, error) {
-		retryReq, rerr := http.NewRequestWithContext(ctx, http.MethodPost, validatedURL,
-			strings.NewReader(form.Encode()))
-		if rerr != nil {
-			return 0, nil, fmt.Errorf("build aliyun console request: %w", rerr)
-		}
-		retryReq.Header.Set("Accept", "*/*")
-		retryReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		if token != "" {
-			retryReq.Header.Set("Authorization", "Bearer "+token)
-		}
-		account.ApplyHeaderOverrides(retryReq.Header)
-
-		resp, derr := s.httpUpstream.Do(retryReq, proxyURL, account.ID, maxInt(account.Concurrency, 1))
-		if derr != nil {
-			return 0, nil, fmt.Errorf("aliyun console request failed: %w", derr)
-		}
-		defer func() { _ = resp.Body.Close() }()
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, aliyunQuotaMaxBodyBytes))
-		return resp.StatusCode, raw, nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	if status != http.StatusOK {
-		return body, fmt.Errorf("aliyun console http %d: %s",
-			status, truncate(strings.TrimSpace(string(body)), 240))
-	}
-	return body, nil
-}
-
 // aliyunConsoleErrorCode 从控制台响应里取错误码（没有则空串）。
 //
 // 官方错误码（实测）：BailianGateway.Login.NotLogined（没登录态/令牌不对）、
@@ -645,25 +458,32 @@ func aliyunRetryOnTransient(
 	return status, body, lastErr
 }
 
-// aliyunOfficialPersonalUsage 是官方个人版用量窗口（官方直接给百分比与重置时间）。
+// aliyunOfficialPersonalUsage 是官方个人版用量窗口（四个数值全是官方原值）。
 type aliyunOfficialPersonalUsage struct {
 	// Window 是窗口名（per5Hour / perWeek / per1Month 等）。
 	Window string
-	// UsedPercent 是官方给的已用百分比（0-1 之间的小数）。
+	// UsedPercent 是官方给的已用百分比（0-1 之间的小数），快照边界再 ×100。
 	UsedPercent float64
+	// UsedCredits 是官方给的已用 Credits（真实零用量是合法值，不能当"字段缺失"）。
+	UsedCredits float64
+	// TotalCredits 是官方给的套餐总量 Credits。
+	TotalCredits float64
 	// ResetAt 是官方给的重置时间（RFC3339）。
 	ResetAt string
 }
 
 // aliyunParseOfficialPersonalUsage 解析官方个人版 usage 响应。
 //
-// 官方返回（来自百炼 CLI 源码 AlibabaTokenPlanPersonalUsageParser 的字段约定）：
+// 官方返回（控制台 Cookie 登录态，实测 2026-12-04）：
 //
-//	{"per5HourPercentage":0.12,"per5HourResetTime":1788328800000,
-//	 "per1MonthPercentage":0.34,"per1MonthResetTime":1790920800000}
+//	{"per1MonthTotalCredits":197967,"per1MonthUsedCredits":47599.53,
+//	 "per1MonthPercentage":0.2404,"per1MonthResetTime":1790920800000}
 //
-// 官方只给**百分比**与**重置时间**，不给绝对已用量；绝对值需要配合官方 quota-config
-// 的档位总量换算（乘一个官方给的数，不是自算 token 价）。
+// 四个字段按后缀分别收进各自的 map，窗口名 = 去掉后缀后的前缀；窗口全集是四个
+// 字段族键的并集。字段是否存在只看 gjson 的 Exists()/map 里有没有该键，**绝不
+// 用数值判断**——0 用量、0 百分比都是合法值。
+// 月窗口（per1Month）是快照的唯一数据源，四个字段缺任意一个就不产出该窗口，
+// 让上层失败关闭，不落零值快照。
 func aliyunParseOfficialPersonalUsage(body []byte) []aliyunOfficialPersonalUsage {
 	root := gjson.ParseBytes(body)
 	// 响应可能裹在 data.DataV2.data.data 里。
@@ -672,12 +492,14 @@ func aliyunParseOfficialPersonalUsage(body []byte) []aliyunOfficialPersonalUsage
 	} else if v := root.Get("data.data"); v.Exists() {
 		root = v
 	}
-	// 官方把每个窗口拆成两个平级字段：per{N}{Unit}Percentage 与 per{N}{Unit}ResetTime。
-	// 两遍扫描**分别**收各自的字段，不靠"值是否为 0"去猜字段类型
-	// （百分比合法值就是 0，用值当判据会把 ResetTime 记录误当成 Percentage 记录）。
 	percentages := map[string]float64{}
+	usedCredits := map[string]float64{}
+	totalCredits := map[string]float64{}
 	resetTimes := map[string]int64{}
 	root.ForEach(func(key, value gjson.Result) bool {
+		if !value.Exists() {
+			return true
+		}
 		name := key.String()
 		switch {
 		case strings.HasSuffix(name, "Percentage"):
@@ -687,6 +509,10 @@ func aliyunParseOfficialPersonalUsage(body []byte) []aliyunOfficialPersonalUsage
 				return true
 			}
 			percentages[strings.TrimSuffix(name, "Percentage")] = pct
+		case strings.HasSuffix(name, "UsedCredits"):
+			usedCredits[strings.TrimSuffix(name, "UsedCredits")] = value.Float()
+		case strings.HasSuffix(name, "TotalCredits"):
+			totalCredits[strings.TrimSuffix(name, "TotalCredits")] = value.Float()
 		case strings.HasSuffix(name, "ResetTime"):
 			ms := value.Int()
 			if ms <= 0 {
@@ -696,9 +522,15 @@ func aliyunParseOfficialPersonalUsage(body []byte) []aliyunOfficialPersonalUsage
 		}
 		return true
 	})
-	// 窗口全集 = 两个字段族出现过的键的并集（官方可能只给百分比不给重置时间）。
-	windows := make(map[string]struct{}, len(percentages)+len(resetTimes))
+	// 窗口全集 = 四个字段族出现过的键的并集。
+	windows := make(map[string]struct{}, len(percentages)+len(usedCredits)+len(totalCredits)+len(resetTimes))
 	for k := range percentages {
+		windows[k] = struct{}{}
+	}
+	for k := range usedCredits {
+		windows[k] = struct{}{}
+	}
+	for k := range totalCredits {
 		windows[k] = struct{}{}
 	}
 	for k := range resetTimes {
@@ -706,11 +538,25 @@ func aliyunParseOfficialPersonalUsage(body []byte) []aliyunOfficialPersonalUsage
 	}
 	out := make([]aliyunOfficialPersonalUsage, 0, len(windows))
 	for window := range windows {
+		pct, hasPct := percentages[window]
+		used, hasUsed := usedCredits[window]
+		total, hasTotal := totalCredits[window]
+		ms, hasReset := resetTimes[window]
+		// 月窗口四字段缺一不可：宁可失败关闭，也不落一个带零值的假快照。
+		if window == "per1Month" && !(hasPct && hasUsed && hasTotal && hasReset) {
+			continue
+		}
 		usage := aliyunOfficialPersonalUsage{Window: window}
-		if pct, ok := percentages[window]; ok {
+		if hasPct {
 			usage.UsedPercent = pct
 		}
-		if ms, ok := resetTimes[window]; ok {
+		if hasUsed {
+			usage.UsedCredits = used
+		}
+		if hasTotal {
+			usage.TotalCredits = total
+		}
+		if hasReset {
 			usage.ResetAt = time.UnixMilli(ms).UTC().Format(time.RFC3339)
 		}
 		out = append(out, usage)
