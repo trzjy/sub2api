@@ -385,6 +385,10 @@ func TestCursorWritebackTransportFailureClosesSession(t *testing.T) {
 		[]CursorToolResult{{CallID: "call_1", Text: []string{"sunny"}}})
 	require.Error(t, err, "传输失败必须返回错误")
 	require.ErrorContains(t, err, io.ErrClosedPipe.Error())
+	var writeErr *cursorResumeUpstreamWriteError
+	require.ErrorAs(t, err, &writeErr, "续轮写回传输失败必须保留账号级重建分类")
+	var requestErr *CursorRequestError
+	require.ErrorAs(t, err, &requestErr, "原有 CUR-EXEC-05 用户错误信息仍须保留")
 
 	// 会话被 finalizer 关闭（不双写、不重放）。
 	record.mu.Lock()

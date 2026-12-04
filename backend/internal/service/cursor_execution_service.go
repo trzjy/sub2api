@@ -1225,6 +1225,7 @@ func (s *CursorExecutionService) cursorResumeRebuildError(
 	)
 	var quotaErr *CursorQuotaExhaustedError
 	var keyErr *CursorKeyRejectedError
+	var writeErr *cursorResumeUpstreamWriteError
 	switch {
 	case errors.As(err, &quotaErr):
 		reason = CursorQuotaExhaustedReason
@@ -1235,6 +1236,12 @@ func (s *CursorExecutionService) cursorResumeRebuildError(
 		// 进而被探针清回候选池、绕过管理员核实）；独立永久停用动作由下方
 		// reason==cursorKeyRejectedReason 分支触发，不走 notifyAccountExhausted 的停调冷却。
 		reason = cursorKeyRejectedReason
+		matched = true
+	case errors.As(err, &writeErr):
+		// The result frame was encoded successfully, but the original AgentRun
+		// could not accept it. Treat that upstream connection as unavailable and
+		// let the existing failover path rebuild the run.
+		reason = CursorUpstreamAccountFailureReason
 		matched = true
 	case errors.Is(err, ErrCursorProtocol):
 		// 2026-12-01 用户裁定：上游吐回协议坏帧（网关解析不了）属账号当下无法服务，
@@ -5677,6 +5684,24 @@ func (e *CursorResumeError) Unwrap() error {
 	return e.Err
 }
 
+type cursorResumeUpstreamWriteError struct {
+	err error
+}
+
+func (e *cursorResumeUpstreamWriteError) Error() string {
+	if e == nil || e.err == nil {
+		return "cursor: resume upstream write failed"
+	}
+	return fmt.Sprintf("cursor: resume upstream write failed: %v", e.err)
+}
+
+func (e *cursorResumeUpstreamWriteError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
 // newCursorResumeError 构造带状态的续轮错误。
 func newCursorResumeError(status int, reason string, err error) *CursorResumeError {
 	return &CursorResumeError{Status: status, Reason: reason, Err: err}
@@ -8797,6 +8822,9 @@ func (s *CursorExecutionService) ResumeCursorSession(
 	if err := intake.DeliverToolResults(ctx, ticket.SessionID, ticket.BatchID, plan.results); err != nil {
 		record.noteStage("resume_write_failed")
 		s.finishCursorSession(record, "resume_write_failed")
+		if rebuildErr := s.cursorResumeRebuildError(record, err, false); rebuildErr != nil {
+			return nil, rebuildErr
+		}
 		return nil, fmt.Errorf("cursor: deliver tool results: %w", err)
 	}
 	record.noteStage("resume_write_done")
@@ -9548,7 +9576,12 @@ func (it *cursorAgentRunIntake) DeliverToolResults(ctx context.Context, sessionI
 	for _, frame := range frames {
 		if err := it.duplex.send(cursorFldClientMessage, frame); err != nil {
 			it.svc.finishCursorSession(it.session, "resume_write_transport_failure")
-			return newCursorRequestError(http.StatusBadGateway, infraerrors.CursorExecResultWriteFailed, "deliver tool result transport failure: %v", err)
+			return &cursorResumeUpstreamWriteError{err: newCursorRequestError(
+				http.StatusBadGateway,
+				infraerrors.CursorExecResultWriteFailed,
+				"deliver tool result transport failure: %v",
+				err,
+			)}
 		}
 		it.session.noteStage("resume_result_written")
 	}

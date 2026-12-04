@@ -426,6 +426,29 @@ func TestCursorResumeERROR_OPENAIRebuildAllowed(t *testing.T) {
 	}
 }
 
+func TestCursorResumeUpstreamWriteFailureRebuildAllowed(t *testing.T) {
+	svc := &CursorExecutionService{sessions: newCursorSessionStore()}
+	session := &cursorSessionRecord{
+		id:           "resume-upstream-write",
+		spec:         cursorSessionSpec{accountID: 11, requestedModel: "cursor-sonnet"},
+		state:        cursorSessionRunning,
+		finalizeDone: make(chan struct{}),
+		logCtx:       context.Background(),
+	}
+	err := &cursorResumeUpstreamWriteError{err: newCursorRequestError(
+		502,
+		"result write failed",
+		"deliver tool result transport failure: %v",
+		errors.New("broken pipe"),
+	)}
+
+	rebuild := svc.cursorResumeRebuildError(session, err, false)
+	require.NotNil(t, rebuild)
+	require.Equal(t, CursorUpstreamAccountFailureReason, rebuild.Reason)
+	require.Equal(t, int64(11), rebuild.DeadAccountID)
+	require.ErrorIs(t, rebuild.Err, err)
+}
+
 // TestIsCursorERROR_OPENAICode 覆盖局部例外判据的边界：只认 ERROR_OPENAI，大小写与
 // 首尾空白不敏感；其它 ERROR_ 业务码一律不命中。
 func TestIsCursorERROR_OPENAICode(t *testing.T) {

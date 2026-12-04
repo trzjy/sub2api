@@ -1090,6 +1090,20 @@ func TestCursorResumeIntakeUnavailableFailsClosed(t *testing.T) {
 	require.False(t, consumed)
 }
 
+func TestCursorResumeUpstreamWriteFailureRequestsRebuild(t *testing.T) {
+	fixture := newCursorResumeFixture(t, CursorResumeProtocolChat, []byte(cursorResumeTestChatFirst), "cursor-test-model",
+		[]cursorToolCallCapture{{ID: "call_1", Name: "get_weather", ArgsJSON: `{"city": "hz"}`}}, "mc-1", "")
+	fixture.intake.failErr = &cursorResumeUpstreamWriteError{err: errors.New("broken pipe")}
+
+	_, serveErr := fixture.resume(t, CursorResumeProtocolChat, []byte(cursorResumeTestChatResume), true)
+	var rebuildErr *CursorResumeRebuildError
+	require.ErrorAs(t, serveErr, &rebuildErr)
+	require.Equal(t, CursorUpstreamAccountFailureReason, rebuildErr.Reason)
+	require.Equal(t, int64(42), rebuildErr.DeadAccountID)
+	status, _ := CursorResumeHTTPStatus(serveErr)
+	require.Zero(t, status)
+}
+
 // ---------------------------------------------------------------------------
 // §25.17.4（A08）：Execute 续轮准入断言——声明续轮却无有效接管 → 出站前 400
 // ---------------------------------------------------------------------------
