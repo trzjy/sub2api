@@ -1522,6 +1522,290 @@ func parseAnthropicContentBlockEvents(t *testing.T, raw string) []anthropicConte
 	return events
 }
 
+// --- Gemini -> Anthropic messages: tool_use boundary regression tests ---
+
+// geminiSSEPartsEvent builds one Gemini upstream SSE frame carrying the given
+// parts. The test bodies are built structurally so JSON escaping cannot hide
+// argument-boundary bugs.
+func geminiSSEPartsEvent(parts ...map[string]any) string {
+	body, err := json.Marshal(map[string]any{
+		"candidates": []any{map[string]any{
+			"content": map[string]any{"parts": parts},
+		}},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return "data: " + string(body) + "\n\n"
+}
+
+func geminiFC(name string, args any) map[string]any {
+	return map[string]any{"functionCall": map[string]any{"name": name, "args": args}}
+}
+
+func geminiFCWithID(name, id string, args any) map[string]any {
+	return map[string]any{"functionCall": map[string]any{"name": name, "id": id, "args": args}}
+}
+
+type geminiToolUseBlock struct {
+	index  int
+	id     string
+	name   string
+	deltas []string
+	args   strings.Builder
+}
+
+type geminiParsedMessagesStream struct {
+	raw    string
+	blocks map[int]*geminiToolUseBlock
+}
+
+// parseGeminiMessagesStream replays the Anthropic SSE contract: every
+// content_block_start must be matched by a stop on the same index before the
+// next start, and tool_use deltas are accumulated per block.
+func parseGeminiMessagesStream(t *testing.T, raw string) *geminiParsedMessagesStream {
+	t.Helper()
+	result := &geminiParsedMessagesStream{raw: raw, blocks: map[int]*geminiToolUseBlock{}}
+	open := -1
+	for _, chunk := range strings.Split(raw, "\n\n") {
+		var eventName, dataLine string
+		for _, line := range strings.Split(chunk, "\n") {
+			switch {
+			case strings.HasPrefix(line, "event:"):
+				eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			case strings.HasPrefix(line, "data:"):
+				dataLine = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			}
+		}
+		switch eventName {
+		case "content_block_start":
+			var p struct {
+				Index        int `json:"index"`
+				ContentBlock struct {
+					Type string `json:"type"`
+					ID   string `json:"id"`
+					Name string `json:"name"`
+				} `json:"content_block"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(dataLine), &p))
+			require.Equalf(t, -1, open, "content block %d opened while block %d is still open", p.Index, open)
+			open = p.Index
+			if p.ContentBlock.Type == "tool_use" {
+				result.blocks[p.Index] = &geminiToolUseBlock{
+					index: p.Index,
+					id:    p.ContentBlock.ID,
+					name:  p.ContentBlock.Name,
+				}
+			}
+		case "content_block_stop":
+			var p struct{ Index int `json:"index"` }
+			require.NoError(t, json.Unmarshal([]byte(dataLine), &p))
+			require.Equalf(t, open, p.Index, "content_block_stop index %d does not match open block %d", p.Index, open)
+			open = -1
+		case "content_block_delta":
+			var p struct {
+				Index int `json:"index"`
+				Delta struct {
+					Type        string `json:"type"`
+					PartialJSON string `json:"partial_json"`
+				} `json:"delta"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(dataLine), &p))
+			if p.Delta.Type == "input_json_delta" {
+				b, ok := result.blocks[p.Index]
+				require.Truef(t, ok, "input_json_delta for non-tool block %d", p.Index)
+				b.deltas = append(b.deltas, p.Delta.PartialJSON)
+				b.args.WriteString(p.Delta.PartialJSON)
+			}
+		}
+	}
+	require.Equal(t, -1, open, "stream ended with a content block still open")
+	return result
+}
+
+func runGeminiMessagesToolStream(t *testing.T, upstreamBody string) *geminiParsedMessagesStream {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(upstreamBody)),
+	}
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	svc := &GeminiMessagesCompatService{}
+	result, err := svc.handleStreamingResponse(c, resp, time.Now(), "claude-3-5-sonnet")
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	return parseGeminiMessagesStream(t, rec.Body.String())
+}
+
+// requireValidToolArgs checks that every tool_use carries exactly one valid
+// JSON object (never two complete JSON values concatenated) and that indexes
+// are contiguous from zero.
+func (p *geminiParsedMessagesStream) requireValidToolArgs(t *testing.T) {
+	t.Helper()
+	require.NotEmpty(t, p.blocks, "expected at least one tool_use block")
+	for idx := 0; idx < len(p.blocks); idx++ {
+		b, ok := p.blocks[idx]
+		require.Truef(t, ok, "missing tool_use block with index %d", idx)
+		require.Truef(t, strings.HasPrefix(b.id, "toolu_"), "block %d id %q lacks toolu_ prefix", idx, b.id)
+		var obj map[string]any
+		require.NoErrorf(t, json.Unmarshal([]byte(b.args.String()), &obj),
+			"block %d args %q is not a single valid JSON object", idx, b.args.String())
+	}
+}
+
+func requireFilePaths(t *testing.T, p *geminiParsedMessagesStream, paths ...string) {
+	t.Helper()
+	require.Len(t, p.blocks, len(paths))
+	for i, want := range paths {
+		b := p.blocks[i]
+		require.Equal(t, "Read", b.name)
+		var obj map[string]string
+		require.NoError(t, json.Unmarshal([]byte(b.args.String()), &obj))
+		require.Equal(t, want, obj["file_path"])
+		require.Len(t, b.deltas, 1, "each independent call must have exactly one initial delta")
+	}
+}
+
+// 1. Three same-name, different-args, no-id functionCalls in three SSE events.
+func TestGeminiMessagesToolCallBoundary_SameNameNoIDSeparateEvents(t *testing.T) {
+	body := geminiSSEPartsEvent(geminiFC("Read", map[string]any{"file_path": "/a"})) +
+		geminiSSEPartsEvent(geminiFC("Read", map[string]any{"file_path": "/b"})) +
+		geminiSSEPartsEvent(geminiFC("Read", map[string]any{"file_path": "/c"})) +
+		"data: [DONE]\n\n"
+	p := runGeminiMessagesToolStream(t, body)
+	p.requireValidToolArgs(t)
+	requireFilePaths(t, p, "/a", "/b", "/c")
+}
+
+// 2. Same three calls, but all three functionCall parts are inside one SSE
+// response. partsInResponse must force a new block per part.
+func TestGeminiMessagesToolCallBoundary_SameNameNoIDOneResponseMultipleParts(t *testing.T) {
+	body := geminiSSEPartsEvent(
+		geminiFC("Read", map[string]any{"file_path": "/a"}),
+		geminiFC("Read", map[string]any{"file_path": "/b"}),
+		geminiFC("Read", map[string]any{"file_path": "/c"}),
+	) + "data: [DONE]\n\n"
+	p := runGeminiMessagesToolStream(t, body)
+	p.requireValidToolArgs(t)
+	requireFilePaths(t, p, "/a", "/b", "/c")
+
+	// Different names in one response must also stay separate.
+	body = geminiSSEPartsEvent(
+		geminiFC("Read", map[string]any{"file_path": "/a"}),
+		geminiFC("Write", map[string]any{"file_path": "/b"}),
+	) + "data: [DONE]\n\n"
+	p = runGeminiMessagesToolStream(t, body)
+	p.requireValidToolArgs(t)
+	require.Len(t, p.blocks, 2)
+	require.Equal(t, "Read", p.blocks[0].name)
+	require.Equal(t, "Write", p.blocks[1].name)
+}
+
+// 3. Three same-name functionCalls with distinct ids: id wins over name.
+func TestGeminiMessagesToolCallBoundary_SameNameDifferentIDs(t *testing.T) {
+	body := geminiSSEPartsEvent(geminiFCWithID("Read", "call-1", map[string]any{"file_path": "/a"})) +
+		geminiSSEPartsEvent(geminiFCWithID("Read", "call-2", map[string]any{"file_path": "/b"})) +
+		geminiSSEPartsEvent(geminiFCWithID("Read", "call-3", map[string]any{"file_path": "/c"})) +
+		"data: [DONE]\n\n"
+	p := runGeminiMessagesToolStream(t, body)
+	p.requireValidToolArgs(t)
+	requireFilePaths(t, p, "/a", "/b", "/c")
+	ids := map[string]bool{}
+	for _, b := range p.blocks {
+		require.Falsef(t, ids[b.id], "duplicate tool_use id %q", b.id)
+		ids[b.id] = true
+	}
+}
+
+// 4. Same id, cumulative argument frames: each delta carries only the suffix.
+func TestGeminiMessagesToolCallBoundary_SameIDCumulativeArgs(t *testing.T) {
+	body := geminiSSEPartsEvent(geminiFCWithID("Read", "call-1", `{"f":"a`)) +
+		geminiSSEPartsEvent(geminiFCWithID("Read", "call-1", `{"f":"a.txt"}`)) +
+		"data: [DONE]\n\n"
+	p := runGeminiMessagesToolStream(t, body)
+	p.requireValidToolArgs(t)
+	require.Len(t, p.blocks, 1)
+	b := p.blocks[0]
+	require.Equal(t, []string{`{"f":"a`, `.txt"}`}, b.deltas)
+	var obj map[string]string
+	require.NoError(t, json.Unmarshal([]byte(b.args.String()), &obj))
+	require.Equal(t, "a.txt", obj["f"])
+}
+
+// 5. Same id, incremental argument frames: fragments concatenate in order.
+func TestGeminiMessagesToolCallBoundary_SameIDIncrementalArgs(t *testing.T) {
+	body := geminiSSEPartsEvent(geminiFCWithID("Read", "call-1", `{"f":`)) +
+		geminiSSEPartsEvent(geminiFCWithID("Read", "call-1", `"a.txt"}`)) +
+		"data: [DONE]\n\n"
+	p := runGeminiMessagesToolStream(t, body)
+	p.requireValidToolArgs(t)
+	require.Len(t, p.blocks, 1)
+	b := p.blocks[0]
+	require.Equal(t, []string{`{"f":`, `"a.txt"}`}, b.deltas)
+	var obj map[string]string
+	require.NoError(t, json.Unmarshal([]byte(b.args.String()), &obj))
+	require.Equal(t, "a.txt", obj["f"])
+}
+
+// 6. Identical argument frames must not append a duplicate or open a new call.
+func TestGeminiMessagesToolCallBoundary_DuplicateArgsIgnored(t *testing.T) {
+	body := geminiSSEPartsEvent(geminiFCWithID("Read", "call-1", `{"f":"a.txt"}`)) +
+		geminiSSEPartsEvent(geminiFCWithID("Read", "call-1", `{"f":"a.txt"}`)) +
+		"data: [DONE]\n\n"
+	p := runGeminiMessagesToolStream(t, body)
+	p.requireValidToolArgs(t)
+	require.Len(t, p.blocks, 1)
+	require.Equal(t, []string{`{"f":"a.txt"}`}, p.blocks[0].deltas)
+}
+
+// 7. A new complete JSON argument after a completed call must close the old
+// block and start a fresh one; the two argument sets never mix.
+func TestGeminiMessagesToolCallBoundary_CompleteJSONThenNewSameName(t *testing.T) {
+	body := geminiSSEPartsEvent(geminiFC("Read", map[string]any{"file_path": "/a"})) +
+		geminiSSEPartsEvent(geminiFC("Read", map[string]any{"file_path": "/b"})) +
+		"data: [DONE]\n\n"
+	p := runGeminiMessagesToolStream(t, body)
+	p.requireValidToolArgs(t)
+	requireFilePaths(t, p, "/a", "/b")
+	require.NotEqual(t, p.blocks[0].id, p.blocks[1].id)
+}
+
+// 8. An empty-args first frame followed by cumulative real args must not leave
+// a "{}" prefix in the final input_json; the real frames become the sole JSON.
+func TestGeminiMessagesToolCallBoundary_EmptyArgsThenCumulativeArgs(t *testing.T) {
+	body := geminiSSEPartsEvent(geminiFC("Read", map[string]any{})) +
+		geminiSSEPartsEvent(geminiFC("Read", `{"f":"a`)) +
+		geminiSSEPartsEvent(geminiFC("Read", `{"f":"a.txt"}`)) +
+		"data: [DONE]\n\n"
+	p := runGeminiMessagesToolStream(t, body)
+	p.requireValidToolArgs(t)
+	require.Len(t, p.blocks, 1)
+	require.Equal(t, []string{`{"f":"a`, `.txt"}`}, p.blocks[0].deltas)
+	var obj map[string]string
+	require.NoError(t, json.Unmarshal([]byte(p.blocks[0].args.String()), &obj))
+	require.Equal(t, "a.txt", obj["f"])
+
+	// A call that truly has no args keeps the start block's input:{} and emits
+	// no partial_json, which is still a valid standalone empty JSON object.
+	emptyBody := geminiSSEPartsEvent(geminiFC("Read", map[string]any{})) + "data: [DONE]\n\n"
+	gin.SetMode(gin.TestMode)
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(emptyBody)),
+	}
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	svc := &GeminiMessagesCompatService{}
+	_, err := svc.handleStreamingResponse(c, resp, time.Now(), "claude-3-5-sonnet")
+	require.NoError(t, err)
+	require.Contains(t, rec.Body.String(), `"input":{}`)
+	require.NotContains(t, rec.Body.String(), `"partial_json":"{}"`)
+}
+
 func TestIsDevinExcludedFromGeminiNative(t *testing.T) {
 	require.False(t, isDevinExcludedFromGeminiNative(nil), "nil account must be allowed through (no exclusion)")
 	require.False(t, isDevinExcludedFromGeminiNative(&Account{Platform: PlatformGemini}), "gemini account must not be excluded")

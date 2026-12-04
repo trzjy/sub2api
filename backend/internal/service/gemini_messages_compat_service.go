@@ -2584,10 +2584,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 	openBlockType := ""
 	seenText := ""
 	seenThought := ""
-	openToolIndex := -1
-	openToolID := ""
-	openToolName := ""
-	seenToolJSON := ""
+	tracker := &geminiToolCallTracker{index: -1, nextIndex: &nextBlockIndex}
 
 	reader := bufio.NewReader(resp.Body)
 	for {
@@ -2640,6 +2637,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 		}
 
 		parts := extractGeminiParts(geminiResp)
+		tracker.beginResponse()
 		for _, part := range parts {
 			if text, ok := part["text"].(string); ok && isGeminiThoughtPart(part) {
 				delta, newSeen := computeGeminiTextDelta(seenThought, text)
@@ -2647,14 +2645,11 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 				if delta == "" {
 					continue
 				}
-				if openToolIndex >= 0 {
+				if toolIdx := tracker.close(); toolIdx >= 0 {
 					writeSSE(c.Writer, "content_block_stop", map[string]any{
 						"type":  "content_block_stop",
-						"index": openToolIndex,
+						"index": toolIdx,
 					})
-					openToolIndex = -1
-					openToolName = ""
-					seenToolJSON = ""
 				}
 				if openBlockType != "thinking" {
 					if openBlockIndex >= 0 {
@@ -2698,14 +2693,11 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 				// tool→text sequence keeps the tool_use block open while the
 				// text block starts, emitting overlapping Anthropic content
 				// blocks that violate the SSE contract.
-				if openToolIndex >= 0 {
+				if toolIdx := tracker.close(); toolIdx >= 0 {
 					writeSSE(c.Writer, "content_block_stop", map[string]any{
 						"type":  "content_block_stop",
-						"index": openToolIndex,
+						"index": toolIdx,
 					})
-					openToolIndex = -1
-					openToolName = ""
-					seenToolJSON = ""
 				}
 
 				delta, newSeen := computeGeminiTextDelta(seenText, text)
@@ -2752,7 +2744,8 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 
 			if fc, ok := part["functionCall"].(map[string]any); ok && fc != nil {
 				name, _ := fc["name"].(string)
-				args := fc["args"]
+				callID, _ := fc["id"].(string)
+				argsText := geminiToolArgsText(fc["args"])
 				if strings.TrimSpace(name) == "" {
 					name = "tool"
 				}
@@ -2767,59 +2760,36 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 					openBlockType = ""
 				}
 
-				// If we receive streamed tool args in pieces, keep a single tool block open and emit deltas.
-				if openToolIndex >= 0 && openToolName != name {
-					writeSSE(c.Writer, "content_block_stop", map[string]any{
-						"type":  "content_block_stop",
-						"index": openToolIndex,
-					})
-					openToolIndex = -1
-					openToolName = ""
-					seenToolJSON = ""
-				}
-
-				if openToolIndex < 0 {
-					openToolID = "toolu_" + randomHex(8)
-					openToolIndex = nextBlockIndex
-					openToolName = name
-					nextBlockIndex++
-					sawToolUse = true
-
+				d := tracker.handle(name, callID, argsText)
+				switch d.action {
+				case geminiToolCallNew:
+					if d.closeIndex >= 0 {
+						writeSSE(c.Writer, "content_block_stop", map[string]any{
+							"type":  "content_block_stop",
+							"index": d.closeIndex,
+						})
+					}
 					writeSSE(c.Writer, "content_block_start", map[string]any{
 						"type":  "content_block_start",
-						"index": openToolIndex,
+						"index": d.index,
 						"content_block": map[string]any{
 							"type":  "tool_use",
-							"id":    openToolID,
-							"name":  name,
+							"id":    d.id,
+							"name":  d.name,
 							"input": map[string]any{},
 						},
 					})
+					sawToolUse = true
+				case geminiToolCallContinue, geminiToolCallIgnore:
+					// No block lifecycle event; only a delta may follow.
 				}
-
-				argsJSONText := "{}"
-				switch v := args.(type) {
-				case nil:
-					// keep default "{}"
-				case string:
-					if strings.TrimSpace(v) != "" {
-						argsJSONText = v
-					}
-				default:
-					if b, err := json.Marshal(args); err == nil && len(b) > 0 {
-						argsJSONText = string(b)
-					}
-				}
-
-				delta, newSeen := computeGeminiTextDelta(seenToolJSON, argsJSONText)
-				seenToolJSON = newSeen
-				if delta != "" {
+				if d.delta != "" {
 					writeSSE(c.Writer, "content_block_delta", map[string]any{
 						"type":  "content_block_delta",
-						"index": openToolIndex,
+						"index": d.index,
 						"delta": map[string]any{
 							"type":         "input_json_delta",
-							"partial_json": delta,
+							"partial_json": d.delta,
 						},
 					})
 				}
@@ -2843,10 +2813,10 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 			"index": openBlockIndex,
 		})
 	}
-	if openToolIndex >= 0 {
+	if toolIdx := tracker.close(); toolIdx >= 0 {
 		writeSSE(c.Writer, "content_block_stop", map[string]any{
 			"type":  "content_block_stop",
-			"index": openToolIndex,
+			"index": toolIdx,
 		})
 	}
 
@@ -3815,6 +3785,183 @@ func computeGeminiTextDelta(seen, incoming string) (delta, newSeen string) {
 	}
 	// Delta mode: treat incoming as incremental chunk.
 	return incoming, seen + incoming
+}
+
+// geminiToolCallAction describes how a functionCall part relates to the
+// currently open tool_use block.
+type geminiToolCallAction int
+
+const (
+	geminiToolCallIgnore geminiToolCallAction = iota
+	geminiToolCallContinue
+	geminiToolCallNew
+)
+
+// geminiToolCallDecision is the converter's decision for one functionCall part.
+// closeIndex >= 0 means an existing tool_use block must be stopped before the
+// new one starts. index/id/name identify the current (or newly created) block;
+// delta is the input_json_delta payload to emit (empty means no output).
+type geminiToolCallDecision struct {
+	action     geminiToolCallAction
+	closeIndex int
+	index      int
+	id         string
+	name       string
+	delta      string
+}
+
+// geminiToolCallTracker owns the identity and accumulated arguments of the
+// currently open tool_use block in a Gemini→Anthropic messages stream. It
+// replaces the previous ad-hoc state that merged distinct same-name calls into
+// one block and concatenated their complete JSON arguments.
+type geminiToolCallTracker struct {
+	index           int
+	id              string
+	upstreamID      string
+	name            string
+	acc             string
+	partsInResponse int
+	nextIndex       *int
+}
+
+func (tr *geminiToolCallTracker) beginResponse() {
+	tr.partsInResponse = 0
+}
+
+// close stops the current tool_use block (if any) and resets all per-call
+// state. It returns the index that needs a content_block_stop, or -1.
+func (tr *geminiToolCallTracker) close() int {
+	idx := tr.index
+	tr.index = -1
+	tr.id = ""
+	tr.upstreamID = ""
+	tr.name = ""
+	tr.acc = ""
+	return idx
+}
+
+func (tr *geminiToolCallTracker) ignored() geminiToolCallDecision {
+	return geminiToolCallDecision{
+		action:     geminiToolCallIgnore,
+		closeIndex: -1,
+		index:      tr.index,
+		id:         tr.id,
+		name:       tr.name,
+	}
+}
+
+func (tr *geminiToolCallTracker) newCall(name, upstreamID, argsText string) geminiToolCallDecision {
+	d := geminiToolCallDecision{
+		action:     geminiToolCallNew,
+		closeIndex: tr.index,
+	}
+	tr.upstreamID = upstreamID
+	tr.id = "toolu_" + randomHex(8)
+	tr.name = name
+	tr.index = *tr.nextIndex
+	*tr.nextIndex = *tr.nextIndex + 1
+	if argsText == "{}" {
+		// Empty args: content_block_start already carries input:{}. Do not emit
+		// a "{}" delta — if a later frame brings real cumulative args, that
+		// frame must be the sole partial_json or the call would end with two
+		// concatenated JSON objects.
+		d.delta = ""
+		tr.acc = ""
+	} else {
+		d.delta = argsText
+		tr.acc = argsText
+	}
+	d.index = tr.index
+	d.id = tr.id
+	d.name = tr.name
+	return d
+}
+
+func (tr *geminiToolCallTracker) continueCall(argsText string) geminiToolCallDecision {
+	d := geminiToolCallDecision{
+		action:     geminiToolCallContinue,
+		closeIndex: -1,
+		index:      tr.index,
+		id:         tr.id,
+		name:       tr.name,
+	}
+	if argsText == "{}" {
+		// Empty args frame inside an existing call: ignore, never append "{}".
+		return d
+	}
+	if argsText == tr.acc || strings.HasPrefix(tr.acc, argsText) {
+		// Duplicate or rewound frame: ignore.
+		return d
+	}
+	if strings.HasPrefix(argsText, tr.acc) {
+		// Cumulative frame: only the newly appended suffix is a delta.
+		d.delta = strings.TrimPrefix(argsText, tr.acc)
+		tr.acc = argsText
+		return d
+	}
+	// Incremental frame: append in order. Two independent complete JSON values
+	// never reach this branch (handle chooses newCall for them).
+	d.delta = argsText
+	tr.acc += argsText
+	return d
+}
+
+func (tr *geminiToolCallTracker) handle(name, callID, argsText string) geminiToolCallDecision {
+	priorParts := tr.partsInResponse
+	tr.partsInResponse++
+
+	// 1. No open tool_use.
+	if tr.index < 0 {
+		return tr.newCall(name, callID, argsText)
+	}
+
+	// 2. Upstream supplied an id: it is authoritative for identity, even when
+	//    the name matches. A different id always starts a new call.
+	if strings.TrimSpace(callID) != "" {
+		if callID == tr.upstreamID {
+			return tr.continueCall(argsText)
+		}
+		return tr.newCall(name, callID, argsText)
+	}
+
+	// 3. No id: decide by part count and argument content.
+	if priorParts > 0 {
+		// Several functionCall parts in one response are separate calls.
+		return tr.newCall(name, callID, argsText)
+	}
+	if argsText == tr.acc || strings.HasPrefix(tr.acc, argsText) {
+		return tr.ignored()
+	}
+	if strings.HasPrefix(argsText, tr.acc) {
+		return tr.continueCall(argsText)
+	}
+	if json.Valid([]byte(tr.acc)) && json.Valid([]byte(argsText)) {
+		// Two independent complete JSON values: never concatenate them.
+		return tr.newCall(name, callID, argsText)
+	}
+	return tr.continueCall(argsText)
+}
+
+// geminiToolArgsText serializes a Gemini functionCall.args value into the text
+// used for an input_json_delta: nil/blank -> "{}", strings are trimmed of a
+// trailing NUL and used verbatim, other values are JSON-marshaled.
+func geminiToolArgsText(args any) string {
+	switch v := args.(type) {
+	case nil:
+		return "{}"
+	case string:
+		s := strings.TrimSuffix(v, "\u0000")
+		if strings.TrimSpace(s) == "" {
+			return "{}"
+		}
+		return s
+	default:
+		b, err := json.Marshal(args)
+		if err != nil || len(b) == 0 {
+			return "{}"
+		}
+		return string(b)
+	}
 }
 
 func mapGeminiFinishReasonToClaudeStopReason(finishReason string) string {
