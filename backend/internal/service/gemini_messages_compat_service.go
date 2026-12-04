@@ -3924,9 +3924,15 @@ func (tr *geminiToolCallTracker) handle(name, callID, argsText string) geminiToo
 		return tr.newCall(name, callID, argsText)
 	}
 
-	// 3. No id: decide by part count and argument content.
+	// 3. No id: decide by part count, name and argument content.
 	if priorParts > 0 {
 		// Several functionCall parts in one response are separate calls.
+		return tr.newCall(name, callID, argsText)
+	}
+	if name != tr.name {
+		// Without an id, a name change still identifies a distinct call —
+		// check it before the argument-duplicate rules so a same-args tool
+		// switch (Read -> Write) is not swallowed as a repeated frame.
 		return tr.newCall(name, callID, argsText)
 	}
 	if argsText == tr.acc || strings.HasPrefix(tr.acc, argsText) {

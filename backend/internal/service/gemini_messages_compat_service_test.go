@@ -1704,6 +1704,26 @@ func TestGeminiMessagesToolCallBoundary_SameNameNoIDOneResponseMultipleParts(t *
 	require.Equal(t, "Write", p.blocks[1].name)
 }
 
+// 2b. Cross-response name change with identical args must open a new call.
+// The same-response variant above is covered by priorParts; here the only
+// signal is the tool name, and the duplicate-args rule must not swallow it.
+func TestGeminiMessagesToolCallBoundary_CrossResponseNameChangeSameArgs(t *testing.T) {
+	body := geminiSSEPartsEvent(geminiFC("Read", map[string]any{"file_path": "/a"})) +
+		geminiSSEPartsEvent(geminiFC("Write", map[string]any{"file_path": "/a"})) +
+		"data: [DONE]\n\n"
+	p := runGeminiMessagesToolStream(t, body)
+	p.requireValidToolArgs(t)
+	require.Len(t, p.blocks, 2)
+	require.Equal(t, "Read", p.blocks[0].name)
+	require.Equal(t, "Write", p.blocks[1].name)
+	require.NotEqual(t, p.blocks[0].id, p.blocks[1].id)
+	for _, b := range p.blocks {
+		var obj map[string]string
+		require.NoError(t, json.Unmarshal([]byte(b.args.String()), &obj))
+		require.Equal(t, "/a", obj["file_path"])
+	}
+}
+
 // 3. Three same-name functionCalls with distinct ids: id wins over name.
 func TestGeminiMessagesToolCallBoundary_SameNameDifferentIDs(t *testing.T) {
 	body := geminiSSEPartsEvent(geminiFCWithID("Read", "call-1", map[string]any{"file_path": "/a"})) +
