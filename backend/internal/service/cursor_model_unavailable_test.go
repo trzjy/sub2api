@@ -104,3 +104,73 @@ func TestCursorSSEStream_ModelUnavailableFrameNotWritten(t *testing.T) {
 	require.Equal(t, before, s.buffer.String(), "命中帧不得写出")
 	require.NotContains(t, s.buffer.String(), "新开对话")
 }
+
+// 2026-12-04 生产活体：cursor 平台 kimi-k3.1 /v1/messages，HTTP 200 透传未分流。
+const cursorUpstreamMaintenanceLiveSample = "系统维护中-模型暂不可用（1796352225272-5148c565）"
+
+func TestCursorMatchKeyRejected_MaintenanceLiveSample(t *testing.T) {
+	err := cursorMatchKeyRejected(cursorUpstreamMaintenanceLiveSample)
+	require.Error(t, err)
+
+	var mu *CursorModelUnavailableError
+	require.ErrorAs(t, err, &mu)
+	require.Equal(t, "1796352225272-5148c565", mu.TurnID)
+	require.Equal(t, cursorUpstreamMaintenanceLiveSample, mu.Template)
+	require.True(t, errors.Is(err, ErrCursorUpstreamModelUnavailable))
+	require.False(t, errors.Is(err, ErrCursorKeyRejectedUpstream), "维护文案不得归为拒付（拒付会停号）")
+
+	var kr *CursorKeyRejectedError
+	require.False(t, errors.As(err, &kr))
+}
+
+func TestCursorMatchKeyRejected_MaintenanceWithoutSuffix(t *testing.T) {
+	err := cursorMatchKeyRejected("系统维护中-模型暂不可用")
+	var mu *CursorModelUnavailableError
+	require.ErrorAs(t, err, &mu)
+	require.Empty(t, mu.TurnID)
+	require.Equal(t, "系统维护中-模型暂不可用", mu.Template)
+}
+
+func TestCursorMatchKeyRejected_MaintenanceNearMissNotMatched(t *testing.T) {
+	for _, text := range []string{
+		"系统维护中，模型暂不可用",
+		"模型暂不可用",
+	} {
+		require.NoErrorf(t, cursorMatchKeyRejected(text), "text %q", text)
+	}
+}
+
+// 一次性解析入口：命中即终态失败，不产出任何 SSE、不当成功。
+func TestCursorParseStream_MaintenanceFailsClosed(t *testing.T) {
+	var stream []byte
+	stream = append(stream, cursorTextDeltaFrame(t, cursorUpstreamMaintenanceLiveSample)...)
+	stream = append(stream, cursorTurnEndedFrame(t,
+		[2]uint64{cursorFldTurnEndedInputTokens, 100},
+		[2]uint64{cursorFldTurnEndedOutputTokens, 20})...)
+
+	lines, err := cursorNewStreamParser("m").cursorParseStream(stream)
+	require.Nil(t, lines, "命中模板不得产出任何 SSE 文本")
+	require.ErrorIs(t, err, ErrCursorUpstreamModelUnavailable)
+	require.NotErrorIs(t, err, ErrCursorKeyRejectedUpstream)
+}
+
+// 流式读循环：模板帧到达时 next() 返回该错误，且该帧文本没有写进输出缓冲。
+func TestCursorSSEStream_MaintenanceFrameNotWritten(t *testing.T) {
+	var frames []byte
+	frames = append(frames, cursorTextDeltaFrame(t, "系统维护中-模型暂")...)
+	frames = append(frames, cursorTextDeltaFrame(t, "不可用（1796352225272-5148c565）")...)
+
+	s := &cursorSSEStream{
+		source: io.NopCloser(bytes.NewReader(frames)),
+		parser: cursorNewStreamParser("m"),
+	}
+	require.NoError(t, s.next(), "模板未完整到达前不得误判")
+	before := s.buffer.String()
+
+	err := s.next()
+	var mu *CursorModelUnavailableError
+	require.ErrorAs(t, err, &mu)
+	require.Equal(t, "1796352225272-5148c565", mu.TurnID)
+	require.Equal(t, before, s.buffer.String(), "命中帧不得写出")
+	require.NotContains(t, s.buffer.String(), "不可用")
+}

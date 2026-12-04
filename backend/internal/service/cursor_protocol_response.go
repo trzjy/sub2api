@@ -746,6 +746,14 @@ func (e *CursorParameterUnsupportedError) Unwrap() error {
 // `[当前模型暂不可用，请发送 继续 或新开对话 (1793521393111-0d01dd7b)]`。
 const cursorUpstreamModelUnavailableTemplate = "当前模型暂不可用，请发送 继续 或新开对话"
 
+// cursorUpstreamMaintenanceTemplate 是上游注入的**固定**"系统维护中-模型暂不可用"模板（不含动态后缀）。
+//
+// 来源：2026-12-04 生产活体（cursor 平台 kimi-k3.1，/v1/messages，HTTP 200 透传未分流），
+// 上游以普通 TextDelta 下发、无 is_server_notice 位，正文形如
+// `系统维护中-模型暂不可用（1796352225272-5148c565）`。后缀括号兼容全角（）与半角 ()，
+// 由现有 cursorMatchInjectedTemplate 统一处理（含 TurnID 提取），无需另设解析器。
+const cursorUpstreamMaintenanceTemplate = "系统维护中-模型暂不可用"
+
 // CursorModelUnavailableError 是 ErrCursorUpstreamModelUnavailable 的结构化载体（方案 §2.4）。
 type CursorModelUnavailableError struct {
 	// Template 是命中的原始模板片段（含动态后缀），原样留存，不改写。
@@ -804,13 +812,17 @@ func (e *CursorQuotaExhaustedError) Unwrap() error { return ErrCursorQuotaExhaus
 
 // cursorMatchKeyRejected 在一段文本里匹配上游固定注入模板，命中即返回结构化错误，未命中返回 nil。
 //
-// 按序匹配：先拒付模板（*CursorKeyRejectedError），再模型暂不可用模板
-// （*CursorModelUnavailableError），最后当日额度耗尽模板（*CursorQuotaExhaustedError）。
+// 按序匹配：先拒付模板（*CursorKeyRejectedError），再两种模型暂不可用模板
+// （*CursorModelUnavailableError：「当前模型暂不可用…」与「系统维护中-模型暂不可用」），
+// 最后当日额度耗尽模板（*CursorQuotaExhaustedError）。
 func cursorMatchKeyRejected(text string) error {
 	if fragment, turnID, ok := cursorMatchInjectedTemplate(text, cursorUpstreamRejectTemplate); ok {
 		return &CursorKeyRejectedError{Template: fragment, TurnID: turnID}
 	}
 	if fragment, turnID, ok := cursorMatchInjectedTemplate(text, cursorUpstreamModelUnavailableTemplate); ok {
+		return &CursorModelUnavailableError{Template: fragment, TurnID: turnID}
+	}
+	if fragment, turnID, ok := cursorMatchInjectedTemplate(text, cursorUpstreamMaintenanceTemplate); ok {
 		return &CursorModelUnavailableError{Template: fragment, TurnID: turnID}
 	}
 	if fragment, turnID, ok := cursorMatchInjectedTemplate(text, cursorUpstreamQuotaExhaustedTemplate); ok {
