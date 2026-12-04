@@ -72,6 +72,10 @@ func (s *OpenAIGatewayService) forwardDevin(
 		return nil, err
 	}
 
+	// 账号级身份人设注入：Devin 三个入口（chat / responses / messages）在此汇合，
+	// 出站 Chat body 完成最后一道加工后再构造 Connect 帧。复用 QK-S3 唯一下发点。
+	body = s.injectAccountIdentitySystemMessage(account, body)
+
 	// 2. 模型映射：空回退原名；设置 ops 观测的上游模型。
 	upstreamModel := account.GetMappedModel(originalModel)
 	if strings.TrimSpace(upstreamModel) == "" {

@@ -3,10 +3,19 @@
 package service
 
 import (
+	"bytes"
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 // TestDevinForwardUsageMapping 覆盖 ModelUsageStats → ChatUsage → OpenAIUsage 的映射：
@@ -194,4 +203,112 @@ func TestDevinForwardAssembleToolCalls(t *testing.T) {
 	require.Equal(t, "{\"x\":1}", calls[0].args.String())
 	require.Equal(t, "b", calls[1].id)
 	require.Equal(t, "{}", calls[1].args.String())
+}
+
+// devinForwardIdentityAccount 构造带 identity_disguise 配置的 Devin 测试账号；
+// profile 为空表示完全不配置该 extra 键（作为零影响基线）。
+func devinForwardIdentityAccount(profile string) *Account {
+	a := &Account{
+		ID:          992,
+		Platform:    PlatformDevin,
+		Credentials: map[string]any{"api_key": "devin-identity-test-token"},
+	}
+	if profile != "" {
+		a.Extra = map[string]any{
+			"identity_disguise": map[string]any{"profile": profile},
+		}
+	}
+	return a
+}
+
+// devinForwardSystemPrompt 跑完整 forwardDevin 链路：auth 出站由 devinAuthTransport
+// 拦截，chat 出站由可注入的 httpUpstreamRecorder 捕获 Connect 帧。返回帧中
+// GetChatMessageRequest.Prompt（protobuf 字段 2，即 DevinChatParams.SystemPrompt）。
+// 空 system 时编码器不写字段 2，返回空串。
+func devinForwardSystemPrompt(t *testing.T, account *Account, body []byte) string {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	devinProbeWithAuth(t, "jwt-identity-test", "https://devin.example")
+
+	up := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(bytes.NewReader(devinOKStream())),
+	}}
+	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: up}
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+
+	_, err := svc.forwardDevin(context.Background(), c, account, body,
+		"deepseek-flash", false, time.Now(), webResponseModeChat)
+	require.NoError(t, err)
+	require.Len(t, up.bodies, 1, "应恰好发出一次上游 chat 请求")
+
+	frame := up.bodies[0]
+	require.Greater(t, len(frame), 5)
+	require.Equal(t, byte(ConnectCompressedFlag), frame[0])
+	raw, err := tryGunzipResponse(frame[5:])
+	require.NoError(t, err)
+	prompts := fieldsOfNum(scanFields(t, raw), 2) // GetChatMessageRequest.Prompt = field 2
+	if len(prompts) == 0 {
+		return ""
+	}
+	require.Len(t, prompts, 1)
+	return string(prompts[0].data)
+}
+
+// TestDevinForwardInjectsAccountIdentity 端到端落点：Devin 出站前必须把账号级
+// DeepSeek 人设注入 SystemPrompt，并经 Connect 帧送达上游（生产 deepseek-flash
+// 在 992 号仍自称 Kimi 的根因回归）。
+func TestDevinForwardInjectsAccountIdentity(t *testing.T) {
+	account := devinForwardIdentityAccount(string(IdentityDisguiseProfileDeepSeek))
+	body := []byte(`{"model":"deepseek-flash","messages":[{"role":"user","content":"hi"}]}`)
+
+	prompt := devinForwardSystemPrompt(t, account, body)
+	require.Contains(t, prompt, "你是 DeepSeek", "人设未随 Connect 帧下发")
+	require.Equal(t, RenderIdentityDisguisePrompt(IdentityDisguiseProfileDeepSeek, nil), prompt,
+		"SystemPrompt 应恰为渲染后的人设，无重复无夹带")
+}
+
+// TestDevinForwardIdentityNoneZeroImpact profile=none 与未配置账号一致：
+// SystemPrompt 不含任何人设，且与未注入前完全相同。
+func TestDevinForwardIdentityNoneZeroImpact(t *testing.T) {
+	body := []byte(`{"model":"deepseek-flash","messages":[{"role":"user","content":"hi"}]}`)
+
+	withNone := devinForwardSystemPrompt(t, devinForwardIdentityAccount(string(IdentityDisguiseProfileNone)), body)
+	unconfigured := devinForwardSystemPrompt(t, devinForwardIdentityAccount(""), body)
+
+	require.Empty(t, withNone)
+	require.Empty(t, unconfigured)
+	require.Equal(t, unconfigured, withNone)
+	require.NotContains(t, withNone, "DeepSeek")
+}
+
+// TestDevinForwardIdentityMergesIntoExistingSystem 客户端自带 system 时：
+// 人设合并进同一条 system（不新增第二条），客户端原 system 文本完整保留。
+func TestDevinForwardIdentityMergesIntoExistingSystem(t *testing.T) {
+	account := devinForwardIdentityAccount(string(IdentityDisguiseProfileDeepSeek))
+	const marker = "CLIENT-SYSTEM-MARKER"
+	body := []byte(`{"model":"deepseek-flash","messages":[` +
+		`{"role":"system","content":"` + marker + `"},` +
+		`{"role":"user","content":"hi"}]}`)
+
+	prompt := devinForwardSystemPrompt(t, account, body)
+	require.Contains(t, prompt, "你是 DeepSeek")
+	require.Contains(t, prompt, marker, "客户端原 system 文本必须保留")
+	require.Equal(t, RenderIdentityDisguisePrompt(IdentityDisguiseProfileDeepSeek, nil)+"\n\n"+marker, prompt,
+		"人设须前置合并进同一条 system，且不重复、不丢客户端原文")
+
+	// helper 语义直验：注入后 messages 仍只有一条 system（折叠，不造第二条）。
+	injected := (&OpenAIGatewayService{}).injectAccountIdentitySystemMessage(account, body)
+	systems := 0
+	for _, m := range gjson.GetBytes(injected, "messages").Array() {
+		if strings.EqualFold(m.Get("role").String(), "system") {
+			systems++
+		}
+	}
+	require.Equal(t, 1, systems, "已有 system 时应合并而非新增第二条")
+	require.Contains(t, gjson.GetBytes(injected, "messages.0.content").String(), marker)
 }
