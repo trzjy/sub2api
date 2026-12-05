@@ -239,6 +239,23 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 	// Devin 把「免费模型限流」装进 HTTP 200 错误信封。限流是请求级/短时信号，
 	// 只切号，不调用 parkDevinQuotaExhausted 或任何停号/冷却。
 	if isDevinUpstreamRateLimited(account, responseBody) {
+		model := ""
+		if len(canonicalModel) > 0 {
+			model = canonicalModel[0]
+		}
+		resetHint := gjson.GetBytes(responseBody, "error.message").String()
+		if len(resetHint) > 200 {
+			resetHint = resetHint[:200]
+		}
+		slog.Warn("devin_upstream_rate_limit_fired",
+			"account_id", account.ID,
+			"account_name", account.Name,
+			"platform", PlatformDevin,
+			"model", model,
+			"upstream_code", gjson.GetBytes(responseBody, "error.code").String(),
+			"retry_after_seconds", gjson.GetBytes(responseBody, "metadata.Retry-After.0").Int(),
+			"reset_hint", resetHint,
+		)
 		return true
 	}
 	if account != nil && account.Platform == PlatformOpenAI && isOpenAIHTTPUpstreamAccessStateError(statusCode, "", responseBody) {
