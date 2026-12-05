@@ -111,6 +111,20 @@ func isDevinUpstreamQuotaExhausted(account *Account, body []byte) bool {
 	return code == "failed_precondition" && strings.Contains(msg, "quota has been exhausted")
 }
 
+// isDevinUpstreamRateLimited 只认上游结构化限流错误，不做自由文本猜词：
+//
+//	{"error":{"code":"resource_exhausted","message":"...free model rate limit..."}}
+//
+// 两个条件同时成立才返回 true。限流是请求级/短时信号，只触发换号、不停号。
+func isDevinUpstreamRateLimited(account *Account, body []byte) bool {
+	if account == nil || account.Platform != PlatformDevin || len(body) == 0 || !gjson.ValidBytes(body) {
+		return false
+	}
+	code := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "error.code").String()))
+	msg := strings.ToLower(gjson.GetBytes(body, "error.message").String())
+	return code == "resource_exhausted" && strings.Contains(msg, "free model rate limit")
+}
+
 // devinQuotaExhaustedWindow 从上游结构化错误里提取耗尽的窗口名。
 // GetUserStatus 不返回 weekly 剩余百分比（实测 billing block 只有 field 14/17/18），
 // 真实对话流 trailer 的 error.message 是区分 daily/weekly 的唯一权威来源。
@@ -220,6 +234,11 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 	defer cancel()
 	if isDevinUpstreamQuotaExhausted(account, responseBody) {
 		s.parkDevinQuotaExhausted(stateCtx, account, responseBody)
+		return true
+	}
+	// Devin 把「免费模型限流」装进 HTTP 200 错误信封。限流是请求级/短时信号，
+	// 只切号，不调用 parkDevinQuotaExhausted 或任何停号/冷却。
+	if isDevinUpstreamRateLimited(account, responseBody) {
 		return true
 	}
 	if account != nil && account.Platform == PlatformOpenAI && isOpenAIHTTPUpstreamAccessStateError(statusCode, "", responseBody) {
