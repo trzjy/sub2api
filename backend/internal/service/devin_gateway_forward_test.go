@@ -5,9 +5,12 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -311,4 +314,103 @@ func TestDevinForwardIdentityMergesIntoExistingSystem(t *testing.T) {
 	}
 	require.Equal(t, 1, systems, "已有 system 时应合并而非新增第二条")
 	require.Contains(t, gjson.GetBytes(injected, "messages.0.content").String(), marker)
+}
+
+// ===== DVDUMP-F2：两个 trailer 错误入口的取证落盘一致性 =====
+
+// devinF2SetupDump 打开取证开关并把落盘根指到临时目录（E 钩子默认关闭）。
+func devinF2SetupDump(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	old := devinRejectDumpRootDir
+	devinRejectDumpRootDir = dir
+	t.Cleanup(func() { devinRejectDumpRootDir = old })
+	t.Setenv(devinRejectDumpEnv, "1")
+	return dir
+}
+
+// devinF2OneDump 读取本次落盘的唯一一份取证 JSON。
+func devinF2OneDump(t *testing.T, dir string) []byte {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "应恰好落盘一份取证文件")
+	data, err := os.ReadFile(filepath.Join(dir, entries[0].Name()))
+	require.NoError(t, err)
+	return data
+}
+
+// devinF2AssertDump 校验落盘内容：request_id 为 cascadeID，request_redacted
+// 为传入 handler 的归一化请求体（raw_body），error_body_redacted 为 trailer 错误体。
+func devinF2AssertDump(t *testing.T, dump, requestBody []byte, sessionKey, code string) {
+	t.Helper()
+	require.Equal(t, sessionKey, gjson.GetBytes(dump, "request_id").String(),
+		"落盘 request_id/session 应为 cascadeID")
+	require.Equal(t, int64(992), gjson.GetBytes(dump, "account_id").Int())
+
+	var want, got any
+	require.NoError(t, json.Unmarshal(requestBody, &want))
+	require.NoError(t, json.Unmarshal([]byte(gjson.GetBytes(dump, "request_redacted").Raw), &got))
+	require.Equal(t, want, got, "落盘 request_redacted 应恰为归一化请求体（raw_body），非上游响应体")
+	require.Equal(t, code, gjson.GetBytes(dump, "error_body_redacted.error.code").String())
+}
+
+// TestDevinStreamingTrailerRejectDump 流式入口 written==false 的 trailer error
+// 分支必须落盘真实请求体与 cascadeID，同时保留原有错误语义。
+func TestDevinStreamingTrailerRejectDump(t *testing.T) {
+	dir := devinF2SetupDump(t)
+	const sessionKey = "cascade-f2-streaming"
+	requestBody := []byte(`{"model":"deepseek-flash","messages":[{"role":"user","content":"f2-stream-probe"}]}`)
+	account := &Account{ID: 992, Platform: PlatformDevin}
+	trailer := []byte(`{"error":{"code":"injected","message":"stream probe"}}`)
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(bytes.NewReader(makeDevinFrame(t, ConnectEndStreamFlag, trailer))),
+	}
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(requestBody))
+
+	svc := &OpenAIGatewayService{cfg: &config.Config{}}
+	result, err := svc.handleDevinStreamingResponse(
+		context.Background(), resp, c, account,
+		"deepseek-flash", "upstream-model", time.Now(),
+		webResponseModeChat, false, nil,
+		requestBody, sessionKey,
+	)
+	require.Nil(t, result, "错误路径不应返回结果")
+	require.Error(t, err, "trailer error 的错误语义必须保留")
+
+	devinF2AssertDump(t, devinF2OneDump(t, dir), requestBody, sessionKey, "injected")
+}
+
+// TestDevinNonStreamingTrailerRejectDump 非流式入口的 trailer error 分支必须
+// 落盘真实请求体与 cascadeID（且不是局部上游响应体），同时保留错误语义。
+func TestDevinNonStreamingTrailerRejectDump(t *testing.T) {
+	dir := devinF2SetupDump(t)
+	const sessionKey = "cascade-f2-nonstream"
+	requestBody := []byte(`{"model":"deepseek-flash","messages":[{"role":"user","content":"f2-nonstream-probe"}]}`)
+	account := &Account{ID: 992, Platform: PlatformDevin}
+	trailer := []byte(`{"error":{"code":"injected","message":"nonstream probe"}}`)
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(bytes.NewReader(makeDevinFrame(t, ConnectEndStreamFlag, trailer))),
+	}
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(requestBody))
+
+	svc := &OpenAIGatewayService{cfg: &config.Config{}}
+	result, err := svc.handleDevinNonStreamingResponse(
+		context.Background(), resp, c, account,
+		"deepseek-flash", "upstream-model", time.Now(),
+		webResponseModeChat, nil,
+		requestBody, sessionKey,
+	)
+	require.Nil(t, result, "错误路径不应返回结果")
+	require.Error(t, err, "trailer error 的错误语义必须保留")
+
+	devinF2AssertDump(t, devinF2OneDump(t, dir), requestBody, sessionKey, "injected")
 }

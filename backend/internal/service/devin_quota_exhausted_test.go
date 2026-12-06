@@ -259,7 +259,7 @@ func TestParkDevinQuotaExhaustedOnMidstreamTrailer(t *testing.T) {
 	result, err := svc.handleDevinStreamingResponse(
 		context.Background(), resp, c, account,
 		"devin-model", "devin-model", time.Now(),
-		webResponseModeChat, false, nil,
+		webResponseModeChat, false, nil, nil, "",
 	)
 	require.NoError(t, err)
 	require.NotNil(t, result)

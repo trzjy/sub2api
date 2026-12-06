@@ -946,3 +946,64 @@ func TestOpenAICNFastPath_AccountBlockFailsOpenWithoutPersistedCooldown(t *testi
 		"fail-open must clear the account block lacking persisted cooldown backing")
 	require.False(t, svc.isOpenAIAccountRuntimeBlocked(account), "fail-open cleared the unbacked account block")
 }
+
+func TestIsDevinRequestShapeRejected(t *testing.T) {
+	devinAccount := &Account{ID: 50001, Platform: PlatformDevin, Type: AccountTypeAPIKey}
+	exactBody := []byte(`{"error":{"code":"invalid_argument","message":"There is an issue with this request, please try a different model."}}`)
+
+	tests := []struct {
+		name    string
+		account *Account
+		body    []byte
+		want    bool
+	}{
+		{
+			name:    "exact code and message",
+			account: devinAccount,
+			body:    exactBody,
+			want:    true,
+		},
+		{
+			name:    "case and whitespace insensitive",
+			account: devinAccount,
+			body:    []byte(`{"error":{"code":" INVALID_ARGUMENT ","message":" There Is An Issue With This Request, Please Try A Different Model. "}}`),
+			want:    true,
+		},
+		{
+			name:    "same code with different message",
+			account: devinAccount,
+			body:    []byte(`{"error":{"code":"invalid_argument","message":"some other invalid argument"}}`),
+			want:    false,
+		},
+		{
+			name:    "other invalid_argument wording must not match",
+			account: devinAccount,
+			body:    []byte(`{"error":{"code":"invalid_argument","message":"There is an issue with this request, please try again."}}`),
+			want:    false,
+		},
+		{
+			name:    "non-devin account",
+			account: &Account{ID: 50002, Platform: PlatformOpenAI, Type: AccountTypeAPIKey},
+			body:    exactBody,
+			want:    false,
+		},
+		{
+			name:    "nil account",
+			account: nil,
+			body:    exactBody,
+			want:    false,
+		},
+		{
+			name:    "invalid json",
+			account: devinAccount,
+			body:    []byte(`not-json-at-all`),
+			want:    false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, isDevinRequestShapeRejected(tt.account, tt.body))
+		})
+	}
+}

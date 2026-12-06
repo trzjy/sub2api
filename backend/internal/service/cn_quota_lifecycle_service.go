@@ -1340,6 +1340,12 @@ func (s *CNQuotaLifecycleService) sweepF3RecoveryAccount(ctx context.Context, ac
 			}
 		}
 		if exhausted {
+			// 只观测：绝不记录 res.Err 原文——Gemini 探针把 API key 放在 URL 查询参数里，
+			// 传输错误可能带完整 URL。status=0 表示传输层失败，status>=500 表示上游 5xx，
+			// 两者已足够区分瞬时类别，且不泄漏凭据。
+			slog.Info("cn_quota_403_recovery_probe_transient_reason",
+				"account_id", account.ID, "generation", rec.Generation,
+				"attempts", 3, "transport_error", res.Err != nil, "status", res.Status)
 			// 达上限：保留 F3 记录（until 不变 = 权威恢复时间仍有效），转既有 sweep 周期
 			// 继续探测（非终止）。下轮 sweep 仍会把本账号纳入候选。
 			slog.Info(eventCNQuota403RecoveryFastRetryExhausted,
@@ -1525,6 +1531,43 @@ func (s *CNQuotaLifecycleService) runCompletionPing(ctx context.Context, account
 	// 必须按协议分派并复用共享 builder；其余账号保持下方 OpenAI 分支逐字不变。
 	if isAnthropicProbeTarget(account) && isAPIKeyOrUpstream(account) {
 		return s.runAnthropicCompletionPing(ctx, account)
+	}
+	// Gemini api_key/upstream 账号的 GetOpenAIProtocolAPIKey() 恒为空，直接走 OpenAI
+	// 分支会在发请求前即记 no api key 型 transient，账号永远回不来。复用共享的
+	// buildRecoveryProbeRequestSpec（gemini 族鉴权在 URL key 参数、/v1beta/models 路径），
+	// 不再造协议分支；其余账号的 OpenAI 分支逐字不变。
+	if account.IsGemini() && isAPIKeyOrUpstream(account) {
+		modelKey := cnQuotaLifecycleProbeModel(account)
+		if modelKey == "" {
+			return f3ProbeResult{Class: f3ProbeTransient, Err: errors.New("f3 recovery probe: no probe model")}
+		}
+		probeReqSpec, _, err := buildRecoveryProbeRequestSpec(account, modelKey, false)
+		if err != nil {
+			return f3ProbeResult{Class: f3ProbeTransient, Err: err}
+		}
+		normalized, err := cnValidateProbeURL(s.cfg, probeReqSpec.url)
+		if err != nil {
+			return f3ProbeResult{Class: f3ProbeTransient, Err: fmt.Errorf("f3 recovery probe validate url: %w", err)}
+		}
+		req, err := http.NewRequestWithContext(ctx, probeReqSpec.method, normalized, strings.NewReader(string(probeReqSpec.body)))
+		if err != nil {
+			return f3ProbeResult{Class: f3ProbeTransient, Err: err}
+		}
+		for k, v := range probeReqSpec.headers {
+			req.Header.Set(k, v)
+		}
+		account.ApplyHeaderOverrides(req.Header)
+
+		proxyURL := s.resolveAccountProxyURL(account)
+		callCtx, cancel := context.WithTimeout(ctx, probeRequestHardTimeout)
+		defer cancel()
+		resp, err := s.httpUpstream.DoWithTLS(req.WithContext(callCtx), proxyURL, account.ID, account.Concurrency, nil)
+		if err != nil {
+			return f3ProbeResult{Class: f3ProbeTransient, Err: err}
+		}
+		defer func() { _ = resp.Body.Close() }()
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		return f3ProbeResult{Class: classifyF3ProbeStatus(resp.StatusCode), Status: resp.StatusCode, Body: raw}
 	}
 	apiKey := strings.TrimSpace(account.GetOpenAIProtocolAPIKey())
 	if apiKey == "" {

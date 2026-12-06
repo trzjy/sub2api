@@ -125,6 +125,20 @@ func isDevinUpstreamRateLimited(account *Account, body []byte) bool {
 	return code == "resource_exhausted" && strings.Contains(msg, "free model rate limit")
 }
 
+// isDevinRequestShapeRejected 只认 Devin 上游固定业务错误，不做自由文本猜词：
+//
+//	{"error":{"code":"invalid_argument","message":"There is an issue with this request, please try a different model."}}
+//
+// code 与 message trim + 转小写后必须严格相等，两个条件同时成立才返回 true。
+func isDevinRequestShapeRejected(account *Account, body []byte) bool {
+	if account == nil || account.Platform != PlatformDevin || len(body) == 0 || !gjson.ValidBytes(body) {
+		return false
+	}
+	code := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "error.code").String()))
+	msg := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "error.message").String()))
+	return code == "invalid_argument" && msg == "there is an issue with this request, please try a different model."
+}
+
 // devinQuotaExhaustedWindow 从上游结构化错误里提取耗尽的窗口名。
 // GetUserStatus 不返回 weekly 剩余百分比（实测 billing block 只有 field 14/17/18），
 // 真实对话流 trailer 的 error.message 是区分 daily/weekly 的唯一权威来源。

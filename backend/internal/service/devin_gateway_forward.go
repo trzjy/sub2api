@@ -154,11 +154,14 @@ func (s *OpenAIGatewayService) forwardDevin(
 	}
 
 	// 8/9. 流式 / 非流式回程。
+	// 传入的 body 即 normalizeDevinTools + injectAccountIdentitySystemMessage 之后、
+	// 交给 BuildDevinChatParams 的同一份归一化请求（raw_body），不是客户端原始 wire；
+	// cascadeID 与请求/响应共用，作为落盘 session/request_id。
 	includeUsage := gjson.GetBytes(body, "stream_options.include_usage").Bool()
 	if reqStream {
-		return s.handleDevinStreamingResponse(ctx, resp, c, account, originalModel, upstreamModel, startTime, mode, includeUsage, ident)
+		return s.handleDevinStreamingResponse(ctx, resp, c, account, originalModel, upstreamModel, startTime, mode, includeUsage, ident, body, cascadeID)
 	}
-	return s.handleDevinNonStreamingResponse(ctx, resp, c, account, originalModel, upstreamModel, startTime, mode, ident)
+	return s.handleDevinNonStreamingResponse(ctx, resp, c, account, originalModel, upstreamModel, startTime, mode, ident, body, cascadeID)
 }
 
 // devinToolConversion 记录一次工具转换，仅用于低量告警（不记 name / 参数 / 请求体）。
@@ -632,6 +635,8 @@ func (s *OpenAIGatewayService) handleDevinStreamingResponse(
 	mode webResponseMode,
 	includeUsage bool,
 	ident *devinResponsesToolIdentity,
+	requestBody []byte, // raw_body：交给 Devin 转换的归一化 Chat 请求，非客户端原始 wire
+	sessionKey string, // cascadeID：trailer 错误落盘时作为 request_id 传入
 ) (*OpenAIForwardResult, error) {
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
@@ -702,6 +707,8 @@ streamLoop:
 				if code != "" {
 					if !written {
 						// 尚未写出任何客户端字节：走完整错误路径（失败关闭）。
+						// 取证落盘只落归一化请求体（raw_body）与上游 trailer 错误体。
+						maybeDumpDevinRejectedRequest(ctx, account.ID, sessionKey, originalModel, upstreamModel, requestBody, payload)
 						errResp := &http.Response{
 							StatusCode: resp.StatusCode,
 							Header:     resp.Header,
@@ -929,8 +936,11 @@ func (s *OpenAIGatewayService) handleDevinNonStreamingResponse(
 	startTime time.Time,
 	mode webResponseMode,
 	ident *devinResponsesToolIdentity,
+	requestBody []byte, // raw_body：交给 Devin 转换的归一化 Chat 请求，非客户端原始 wire
+	sessionKey string, // cascadeID：trailer 错误落盘时作为 request_id 传入
 ) (*OpenAIForwardResult, error) {
-	body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
+	// respBody 是上游响应体，绝不可当请求体传给落盘；落盘只用入参 requestBody。
+	respBody, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
 	if err != nil {
 		if isOpenAICNFirstByteTimeout(err) {
 			return nil, s.failoverOpenAICNFirstByteTimeout(ctx, account, upstreamModel)
@@ -947,7 +957,7 @@ func (s *OpenAIGatewayService) handleDevinNonStreamingResponse(
 	toolAcc := &ToolCallAccumulator{}
 	var assembled []*devinAssembledToolCall
 
-	reader := NewDevinStreamReader(bytes.NewReader(body))
+	reader := NewDevinStreamReader(bytes.NewReader(respBody))
 	for {
 		payload, endStream, rerr := reader.Next()
 		if rerr != nil {
@@ -955,6 +965,8 @@ func (s *OpenAIGatewayService) handleDevinNonStreamingResponse(
 		}
 		if endStream {
 			if code, _ := devinTrailerError(payload); code != "" {
+				// 取证落盘只落归一化请求体（raw_body）与上游 trailer 错误体。
+				maybeDumpDevinRejectedRequest(ctx, account.ID, sessionKey, originalModel, upstreamModel, requestBody, payload)
 				errResp := &http.Response{
 					StatusCode: resp.StatusCode,
 					Header:     resp.Header,

@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"testing"
 	"time"
@@ -647,4 +648,160 @@ func TestVerifier_CodeBuddy403_RouteProbe_NativeVsShadowEntries(t *testing.T) {
 		require.Equal(t, 1, counter.incrementCalls)
 		require.Equal(t, 0, repo.setErrorCalls)
 	})
+}
+
+// ---------------------------------------------------------------------------
+// DV403-C2：通用 CF 边缘 403 在 Gemini apikey 可达路径走 F3
+// ---------------------------------------------------------------------------
+
+const genericCFEdge403Body = `{"error":{"message":"Upstream request failed","type":"upstream_error"},"type":"error"}`
+
+// TestIsGenericCFEdge403Body 精确命中 + 近似 body 不命中 + 空 body 不命中。
+func TestIsGenericCFEdge403Body(t *testing.T) {
+	require.True(t, isGenericCFEdge403Body([]byte(genericCFEdge403Body)))
+	// trim + 小写归一化后仍应命中。
+	require.True(t, isGenericCFEdge403Body([]byte(
+		`  {"error":{"message":" UPSTREAM REQUEST FAILED ","type":"UPSTREAM_ERROR"},"type":"ERROR"}  `)))
+
+	nearMisses := []string{
+		``,                                                                                                    // 空 body
+		`   `,                                                                                                 // 仅空白
+		`not json`,                                                                                            // 非法 JSON
+		`[]`,                                                                                                  // 合法 JSON 但结构不符
+		`{"error":{"message":"Upstream request failed","type":"upstream_error"}}`,                            // 缺顶层 type
+		`{"error":{"message":"Upstream request failed","type":"invalid_request_error"},"type":"error"}`,      // error.type 不符
+		`{"error":{"message":"permission denied by policy","type":"upstream_error"},"type":"error"}`,         // error.message 不符
+		`{"error":{"message":"Upstream request failed","type":"upstream_error"},"type":"success"}`,           // 顶层 type 不符
+		`{"message":"Upstream request failed","type":"error"}`,                                               // 无 error 对象
+	}
+	for i, body := range nearMisses {
+		require.False(t, isGenericCFEdge403Body([]byte(body)), "近似 body 不应命中 [%d]: %s", i, body)
+	}
+}
+
+// f3RepoStub 在共享 repo stub 之上实现 http403RecoveryRepo，用于观测 F3 写点。
+type f3RepoStub struct {
+	*rateLimitAccountRepoStub
+	allocCalls int
+	markCalls  int
+	markMsg    string
+	markUntil  time.Time
+	allocErr   error
+	markErr    error
+}
+
+func (r *f3RepoStub) AllocHTTP403Generation(ctx context.Context, accountID int64) (int64, error) {
+	r.allocCalls++
+	if r.allocErr != nil {
+		return 0, r.allocErr
+	}
+	return 7, nil
+}
+
+func (r *f3RepoStub) Mark403PausedWithRecovery(ctx context.Context, accountID int64, until time.Time, generation int64, reason string, errorMsg string, tempUnschedulable *time.Time) error {
+	r.markCalls++
+	r.markMsg = errorMsg
+	r.markUntil = until
+	return r.markErr
+}
+
+func (r *f3RepoStub) ClearHTTP403RecoveryIfOwned(ctx context.Context, accountID int64, generation int64) (bool, error) {
+	return false, nil
+}
+
+func (r *f3RepoStub) TransitionHTTP403RecoveryTo(ctx context.Context, accountID int64, generation int64, target HTTP403TransitionTarget) (bool, error) {
+	return false, nil
+}
+
+func (r *f3RepoStub) ListHTTP403RecoveryDueAccounts(ctx context.Context, now time.Time, limit int) ([]*Account, error) {
+	return nil, nil
+}
+
+func (r *f3RepoStub) UpdateHTTP403RecoveryUntil(ctx context.Context, accountID int64, generation int64, newUntil time.Time, reason string) (bool, error) {
+	return false, nil
+}
+
+func (r *f3RepoStub) RemoveHTTP403RecoveryRecord(ctx context.Context, accountID int64, generation int64) (bool, error) {
+	return false, nil
+}
+
+func (r *f3RepoStub) ListLegacyHTTP403ErrorAccounts(ctx context.Context, limit int) ([]*Account, error) {
+	return nil, nil
+}
+
+// TestHandle403GeminiGenericCFUsesF3 钉住两件事：
+//  1. Gemini apikey + 精确 body 经 HandleUpstreamError → handle403 命中 F3 写点，
+//     且 F3 写入后没有 SetError / handleAuthError；
+//  2. OpenAI 账号同样 body 仍走原路径（无 F3、SetError 判死）。
+func TestHandle403GeminiGenericCFUsesF3(t *testing.T) {
+	geminiRepo := &f3RepoStub{rateLimitAccountRepoStub: &rateLimitAccountRepoStub{}}
+	geminiService := NewRateLimitService(geminiRepo, nil, &config.Config{}, nil, nil)
+	geminiAccount := &Account{
+		ID: 601, Platform: PlatformGemini, Type: AccountTypeAPIKey,
+		Status: StatusActive, Schedulable: true,
+	}
+
+	geminiDisable := geminiService.HandleUpstreamError(
+		context.Background(), geminiAccount, http.StatusForbidden, http.Header{},
+		[]byte(genericCFEdge403Body),
+	)
+
+	require.True(t, geminiDisable, "仍返回 failover 信号换号")
+	require.Equal(t, 1, geminiRepo.allocCalls, "F3 AllocHTTP403Generation 必须被调用")
+	require.Equal(t, 1, geminiRepo.markCalls, "F3 Mark403PausedWithRecovery 必须被调用")
+	require.Equal(t, 0, geminiRepo.setErrorCalls, "F3 写入后不得再 SetError / handleAuthError")
+	require.Contains(t, geminiRepo.markMsg, "Access forbidden (403):")
+	require.False(t, geminiRepo.markUntil.IsZero(), "F3 恢复 until 必须被写入")
+
+	openAIRepo := &f3RepoStub{rateLimitAccountRepoStub: &rateLimitAccountRepoStub{}}
+	openAIService := NewRateLimitService(openAIRepo, nil, &config.Config{}, nil, nil)
+	openAIAccount := &Account{
+		ID: 602, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+		Status: StatusActive, Schedulable: true,
+	}
+
+	openAIDisable := openAIService.HandleUpstreamError(
+		context.Background(), openAIAccount, http.StatusForbidden, http.Header{},
+		[]byte(genericCFEdge403Body),
+	)
+
+	require.True(t, openAIDisable)
+	require.Equal(t, 0, openAIRepo.allocCalls, "OpenAI 路径不得进入 F3")
+	require.Equal(t, 0, openAIRepo.markCalls, "OpenAI 路径不得进入 F3")
+	require.Equal(t, 1, openAIRepo.setErrorCalls, "OpenAI 路径同样 body 仍走原判死分支")
+}
+
+// TestHandle403GeminiF3WriteFailureNoSetError 钉住终审 blocker：Gemini 分支的 F3 写失败
+// 只允许记 Warn 并返回 failover 信号，不得降级到 SetError（会永久判死且破坏 CAS 所有权）。
+func TestHandle403GeminiF3WriteFailureNoSetError(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		allocErr     error
+		markErr      error
+		wantMarkCall int
+	}{
+		{name: "alloc_failed", allocErr: errors.New("db unavailable"), wantMarkCall: 0},
+		{name: "mark_failed", markErr: errors.New("db unavailable"), wantMarkCall: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &f3RepoStub{
+				rateLimitAccountRepoStub: &rateLimitAccountRepoStub{},
+				allocErr:                 tc.allocErr,
+				markErr:                  tc.markErr,
+			}
+			svc := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+			acc := &Account{
+				ID: 604, Platform: PlatformGemini, Type: AccountTypeAPIKey,
+				Status: StatusActive, Schedulable: true,
+			}
+			got := svc.HandleUpstreamError(
+				context.Background(), acc, http.StatusForbidden, http.Header{},
+				[]byte(genericCFEdge403Body),
+			)
+			require.True(t, got, "仍返回 failover 信号")
+			require.Equal(t, 1, repo.allocCalls, "必须尝试 F3 代次分配")
+			require.Equal(t, tc.wantMarkCall, repo.markCalls, "必须走到对应的失败点")
+			require.Equal(t, 0, repo.setErrorCalls, "F3 写失败不得降级到 SetError")
+		})
+	}
 }

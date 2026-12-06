@@ -10,10 +10,12 @@ package service
 // TH/Kira 确认探针分类与请求形状。
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"sort"
 	"strings"
@@ -3604,4 +3606,82 @@ func TestF3CompletionPingProtocolDispatch(t *testing.T) {
 		require.Contains(t, res.Err.Error(), "api key")
 		require.Equal(t, 0, upstream.tlsCalls, "构造失败不得发请求")
 	})
+}
+
+// TestRunCompletionPingGeminiAPIKeyBuildsRequest 覆盖外审 blocker B1：Gemini apikey
+// 账号必须复用 buildRecoveryProbeRequestSpec 构造并实际发出请求，不得在取
+// GetOpenAIProtocolAPIKey() 时提前记 no api key 型 transient（账号永远回不来）。
+func TestRunCompletionPingGeminiAPIKeyBuildsRequest(t *testing.T) {
+	acc := &Account{
+		ID: 1007, Platform: PlatformGemini, Type: AccountTypeAPIKey, Status: StatusActive,
+		Credentials: map[string]any{
+			"api_key":       "gemini-f3-test-key",
+			"base_url":      "https://generativelanguage.googleapis.com",
+			"model_mapping": map[string]any{"gemini-served-model": "gemini-2.5-flash"},
+		},
+	}
+	upstream := &quotaCaptureUpstream{statusCode: http.StatusOK, body: `{"candidates":[]}`}
+	svc := NewCNQuotaLifecycleService(newQuotaLifecycleFakeRepo(acc), upstream, &config.Config{}, &fakeQuotaAlertStore{})
+
+	res := svc.runCompletionPing(context.Background(), acc)
+
+	require.NotEqual(t, f3ProbeTransient, res.Class, "不得是 no api key 型瞬时失败")
+	require.Equal(t, f3ProbeRecovered2xx, res.Class)
+	require.Equal(t, 1, upstream.tlsCalls, "Gemini apikey 探针必须经同一 DoWithTLS 出口实际发出一次请求")
+	require.Contains(t, upstream.lastURL, "/v1beta/models/", "必须使用共享 builder 的 Gemini 版本感知路径")
+	require.Contains(t, upstream.lastURL, "key=gemini-f3-test-key", "鉴权必须由 builder 写入 URL key 参数")
+	require.Contains(t, upstream.lastURL, "/gemini-2.5-flash:streamGenerateContent", "模型取 cnQuotaLifecycleProbeModel 同口径并进入 URL 路径")
+
+	spec, family, err := buildRecoveryProbeRequestSpec(acc, "gemini-2.5-flash", false)
+	require.NoError(t, err)
+	require.Equal(t, "gemini", family)
+	require.NotNil(t, spec)
+	require.NotEmpty(t, spec.url)
+	require.Equal(t, spec.url, upstream.lastURL, "探针发出的 URL 必须等于共享 builder 产物")
+}
+
+// TestSweepF3RecoveryTransientReasonLogged 验证持续 transient 耗尽后新增的原因日志
+// 含 reason/attempts=3/status，且既有两条耗尽事件仍各一次（只观测、零行为变更）。
+func TestSweepF3RecoveryTransientReasonLogged(t *testing.T) {
+	const failText = "transient upstream dial failure"
+	acc := newQuotaLifecycleDeepseekAccount(778)
+	repo := newQuotaLifecycleFakeRepo(acc)
+	svc := NewCNQuotaLifecycleService(repo, &quotaCaptureUpstream{statusCode: http.StatusOK, body: "{}"},
+		&config.Config{}, &fakeQuotaAlertStore{})
+	svc.SetQuotaF3ProbeOverride(func(context.Context, *Account) (f3ProbeResponseClass, int, []byte, error) {
+		return f3ProbeTransient, 0, nil, errors.New(failText)
+	})
+	now := quotaLifecycleBase
+	require.NoError(t, repo.Mark403PausedWithRecovery(context.Background(), acc.ID, now.Add(time.Hour), 1, "f3", "403", nil))
+	rec := repo.f3Records[acc.ID]
+
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+
+	require.NoError(t, svc.sweepF3RecoveryAccount(context.Background(), acc, rec, now))
+
+	counts := map[string]int{}
+	var reasonEvent map[string]any
+	for _, line := range bytes.Split(bytes.TrimSpace(buf.Bytes()), []byte("\n")) {
+		if len(line) == 0 {
+			continue
+		}
+		var entry map[string]any
+		require.NoError(t, json.Unmarshal(line, &entry))
+		msg, _ := entry["msg"].(string)
+		counts[msg]++
+		if msg == "cn_quota_403_recovery_probe_transient_reason" {
+			reasonEvent = entry
+		}
+	}
+	require.NotNil(t, reasonEvent, "持续 transient 必须出现原因日志")
+	require.NotContains(t, reasonEvent, "reason", "原因日志不得包含可能带 API key 的传输错误原文")
+	require.Equal(t, true, reasonEvent["transport_error"])
+	require.Equal(t, float64(3), reasonEvent["attempts"])
+	require.Equal(t, float64(0), reasonEvent["status"])
+	require.Equal(t, float64(acc.ID), reasonEvent["account_id"])
+	require.Equal(t, 1, counts["cn_quota_403_recovery_fast_retry_exhausted"])
+	require.Equal(t, 1, counts["cn_quota_403_recovery_probe_result"])
 }

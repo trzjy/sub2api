@@ -1189,6 +1189,33 @@ func isCNCoolingEligible(account *Account) bool {
 	return account != nil && account.IsCNProvider() && !account.IsWebAccessMode()
 }
 
+// isGenericCFEdge403Body 严格识别 Cloudflare 边缘通用 403 报文：合法 JSON，且
+// error.message=="Upstream request failed"（trim+小写）、error.type=="upstream_error"、
+// 顶层 type=="error" 三者同时成立。近似报文一律不命中，避免把真正的账号级 403
+// 误吸入 F3 恢复链。
+func isGenericCFEdge403Body(body []byte) bool {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || !json.Valid(trimmed) {
+		return false
+	}
+	var payload struct {
+		Type  string `json:"type"`
+		Error struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(trimmed, &payload); err != nil {
+		return false
+	}
+	message := strings.ToLower(strings.TrimSpace(payload.Error.Message))
+	errorType := strings.ToLower(strings.TrimSpace(payload.Error.Type))
+	topType := strings.ToLower(strings.TrimSpace(payload.Type))
+	return message == "upstream request failed" &&
+		errorType == "upstream_error" &&
+		topType == "error"
+}
+
 // handle403 处理 403 Forbidden 错误
 // Antigravity 平台区分 validation/violation/generic 三种类型，均 SetError 永久禁用；
 // Cloudflare 1010 是请求/边缘级拦截，不应视为账号级故障；其他平台保持既有行为。
@@ -1201,6 +1228,29 @@ func (s *RateLimitService) handle403(ctx context.Context, account *Account, upst
 			"upstream_message", upstreamMsg,
 		)
 		return false
+	}
+
+	// Gemini apikey 账号的通用 CF 边缘 403（message=Upstream request failed /
+	// type=upstream_error / 顶层 type=error）是边缘级拦截，不构成账号凭据失效证据。
+	// 走 F3 403 恢复链，由 lifecycle sweep 独家拥有恢复探测；F3 写入后不得再
+	// handleAuthError / SetError，否则会破坏 F3 的 CAS 所有权。
+	if account != nil && account.IsGemini() && account.Type == AccountTypeAPIKey && isGenericCFEdge403Body(responseBody) {
+		msg := buildForbiddenErrorMessage(
+			"Access forbidden (403):",
+			upstreamMsg,
+			responseBody,
+			"account may be suspended or lack permissions",
+		)
+		if f3Repo, ok := s.accountRepo.(http403RecoveryRepo); ok {
+			// Gemini 分支禁止任何 SetError 降级：写失败只记 Warn 并返回 failover 信号，
+			// 账号保持现状，不做无法恢复的永久判死。
+			s.writeF3ThreeStrikeEntry(ctx, account, msg, upstreamMsg, responseBody, f3Repo, true)
+		} else {
+			slog.Warn("gemini_403_f3_repo_unsupported",
+				"account_id", account.ID,
+				"reason", "accountRepo does not implement http403RecoveryRepo; no SetError fallback")
+		}
+		return true
 	}
 
 	if account.Platform == PlatformAntigravity {
@@ -1390,7 +1440,7 @@ func (s *RateLimitService) handleOpenAI403(ctx context.Context, account *Account
 		// 由 cn_quota_lifecycle sweep 独家拥有恢复探测（不再走 handleAuthError 永久禁用）。
 		// repo 不支持 F3 窄面 → 能力降级回退 handleAuthError + Warn（不吞错）。
 		if f3Repo, ok := s.accountRepo.(http403RecoveryRepo); ok {
-			s.writeF3ThreeStrikeEntry(ctx, account, msg, upstreamMsg, responseBody, f3Repo)
+			s.writeF3ThreeStrikeEntry(ctx, account, msg, upstreamMsg, responseBody, f3Repo, false)
 		} else {
 			slog.Warn("openai_403_f3_repo_unsupported",
 				"account_id", account.ID,
@@ -1423,12 +1473,15 @@ func (s *RateLimitService) handleOpenAI403(ctx context.Context, account *Account
 // 解析上游 403 报文的 paused-until——成功 → AllocHTTP403Generation + Mark403PausedWithRecovery
 // （until=解析值、tempUnschedulable=nil，恢复探测权独交 lifecycle sweep）；失败 → 同原语 +
 // until=now+10min 冷却循环（无 until 也须保持 ops 可见，入冷却轮，下轮 sweep 续探）。解析
-// 成功/失败均发 §7.1 事件。repo 原语失败 → 回退 handleAuthError（能力降级，不吞错）。
-func (s *RateLimitService) writeF3ThreeStrikeEntry(ctx context.Context, account *Account, msg, upstreamMsg string, responseBody []byte, f3Repo http403RecoveryRepo) {
+// 成功/失败均发 §7.1 事件。noSetErrorFallback=true（Gemini 通用 CF 403 专用）时，repo 原语失败
+// 只记 Warn 不回退 handleAuthError，避免无法恢复的永久判死；false（三振路径）保持原回退语义。
+func (s *RateLimitService) writeF3ThreeStrikeEntry(ctx context.Context, account *Account, msg, upstreamMsg string, responseBody []byte, f3Repo http403RecoveryRepo, noSetErrorFallback bool) {
 	generation, err := f3Repo.AllocHTTP403Generation(ctx, account.ID)
 	if err != nil {
 		slog.Warn("openai_403_f3_alloc_failed", "account_id", account.ID, "error", err)
-		s.handleAuthError(ctx, account, msg)
+		if !noSetErrorFallback {
+			s.handleAuthError(ctx, account, msg)
+		}
 		return
 	}
 	until, ok := ParseHTTP403PausedUntil(upstreamMsg, responseBody)
@@ -1447,7 +1500,9 @@ func (s *RateLimitService) writeF3ThreeStrikeEntry(ctx context.Context, account 
 	// 由 lifecycle sweep 独家拥有恢复探测）。
 	if err := f3Repo.Mark403PausedWithRecovery(ctx, account.ID, until, generation, reason, msg, nil); err != nil {
 		slog.Warn("openai_403_f3_mark_failed", "account_id", account.ID, "error", err)
-		s.handleAuthError(ctx, account, msg)
+		if !noSetErrorFallback {
+			s.handleAuthError(ctx, account, msg)
+		}
 		return
 	}
 	if !ok {

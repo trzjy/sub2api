@@ -1049,6 +1049,22 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		)
 	}
 
+	// Devin 把「请求形状被拒」固定业务错误装进 HTTP 200 信封。该错误与账号健康无关，
+	// 只切号重试：记 ops 后直接返回可切号错误，不写任何客户端响应、不调用落盘函数。
+	// 落盘由 forwardDevin 侧负责，本分支不得越权。
+	if account != nil && account.Platform == PlatformDevin && isDevinRequestShapeRejected(account, body) {
+		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+			Kind:               "failover",
+			Message:            upstreamMsg,
+			UpstreamStatusCode: resp.StatusCode,
+		})
+		return nil, &UpstreamFailoverError{
+			StatusCode:             resp.StatusCode,
+			ResponseBody:           body,
+			RequestScopedTransient: true,
+		}
+	}
+
 	if isOpenAIRequestBodyTooLargeError(resp.StatusCode, upstreamMsg, body) {
 		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 			ProxyID:            opsUpstreamProxyID(account),
