@@ -260,6 +260,92 @@ func classifyF3ProbeStatus(status int) f3ProbeResponseClass {
 	}
 }
 
+// ---- 探测失败诊断分类（A 行）：只表达状态码/阶段语义，不承载响应体、文案或 extra 键 ----
+
+// probeFailureClass 是探测失败诊断类别。与 F3 恢复类别刻意分离：F3 的 2xx→recovered_2xx
+// 驱动清停调；本枚举的 2xx 只表示「HTTP 成功但 body 校验失败」，且仅在调用方判定 body
+// 无效后才使用。
+type probeFailureClass string
+
+const (
+	probeFailureHTTP2xxButInvalid probeFailureClass = "http_2xx_but_invalid"
+	probeFailureHTTP401           probeFailureClass = "http_401"
+	probeFailureHTTP402           probeFailureClass = "http_402"
+	probeFailureHTTP403           probeFailureClass = "http_403"
+	probeFailureHTTP429           probeFailureClass = "http_429"
+	probeFailureHTTP5xx           probeFailureClass = "http_5xx"
+	probeFailureHTTPOther         probeFailureClass = "http_other"
+	// transport_error：传输/读体失败（非 HTTP 状态码，由调用方拿到错误时直接归类）。
+	probeFailureTransportError probeFailureClass = "transport_error"
+	// 构造阶段失败（非 HTTP 状态码，由调用方在发请求前直接归类）。
+	probeFailureNoModel    probeFailureClass = "no_model"
+	probeFailureBuildError probeFailureClass = "build_error"
+	probeFailureInvalidURL probeFailureClass = "invalid_url"
+)
+
+// classifyProbeFailureStatus 复用 classifyF3ProbeStatus 的状态码映射语义，但不复用其恢复含义：
+// 2xx 归 http_2xx_but_invalid（是否算失败由调用方在 body 校验后决定），5xx 归 http_5xx。
+// 通过委托保证与 F3 映射逐档一致，F3 的 recovered_2xx 清停调行为不受影响。
+func classifyProbeFailureStatus(status int) probeFailureClass {
+	switch classifyF3ProbeStatus(status) {
+	case f3ProbeRecovered2xx:
+		return probeFailureHTTP2xxButInvalid
+	case f3ProbeAuth401:
+		return probeFailureHTTP401
+	case f3ProbeQuota402:
+		return probeFailureHTTP402
+	case f3ProbeStill403:
+		return probeFailureHTTP403
+	case f3ProbeRate429:
+		return probeFailureHTTP429
+	case f3ProbeTransient:
+		return probeFailureHTTP5xx
+	default:
+		return probeFailureHTTPOther
+	}
+}
+
+// 探测诊断 mode/kind 白名单字面值（仅枚举名，不承载响应体/文案/key）。
+const (
+	probeDiagnosticUnknown = "unknown"
+
+	probeDiagnosticModeEcho        = "echo"
+	probeDiagnosticModeNoEcho      = "noecho"
+	probeDiagnosticModeOverload    = "overload"
+	probeDiagnosticModeTransient   = "transient"
+	probeDiagnosticModeUnavailable = "unavailable"
+
+	probeDiagnosticKindQuota  = "quota"
+	probeDiagnosticKindActual = "actual"
+	probeDiagnosticKindBoth   = "both"
+)
+
+// normalizeProbeDiagnosticEnum 把任意 mode/kind 字符串映射到已知枚举：命中白名单才返回对应
+// 常量，其余一律 "unknown"。返回值永远是包内常量，绝不原样透传输入（防止 extra 被误填
+// 带凭据内容后被写回诊断字段）。
+func normalizeProbeDiagnosticEnum(value string) string {
+	switch value {
+	case probeDiagnosticModeEcho:
+		return probeDiagnosticModeEcho
+	case probeDiagnosticModeNoEcho:
+		return probeDiagnosticModeNoEcho
+	case probeDiagnosticModeOverload:
+		return probeDiagnosticModeOverload
+	case probeDiagnosticModeTransient:
+		return probeDiagnosticModeTransient
+	case probeDiagnosticModeUnavailable:
+		return probeDiagnosticModeUnavailable
+	case probeDiagnosticKindQuota:
+		return probeDiagnosticKindQuota
+	case probeDiagnosticKindActual:
+		return probeDiagnosticKindActual
+	case probeDiagnosticKindBoth:
+		return probeDiagnosticKindBoth
+	default:
+		return probeDiagnosticUnknown
+	}
+}
+
 // f3LogWarnOnce 在能力缺失降级时输出一次 Warn（调用方保证一次性断言，这里仅格式化）。
 func f3CapabilityWarn(repo interface{}, detail string) {
 	slog.Warn("cn_quota_403_recovery_repo_unsupported",

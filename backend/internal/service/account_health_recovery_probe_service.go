@@ -1454,14 +1454,25 @@ func (p *AccountHealthRecoveryProbeService) probeUpstreamDataPlaneWithProtocol(c
 // 传输（DoWithTLS + proxy + TLS 指纹 + 45s 超时 + 读上限 + 头覆写 + OpenCode 会话头 +
 // muse UA）与 CAS/generation/probe_due_at/lock 节奏逐字保留。
 func (p *AccountHealthRecoveryProbeService) probeUpstreamDataPlaneWithProtocolForModel(ctx context.Context, acc *Account, model string, forceChatCompletions bool) (bool, error) {
+	ok, _, err := p.probeUpstreamDataPlaneWithProtocolForModelDetailed(ctx, acc, model, forceChatCompletions)
+	return ok, err
+}
+
+// probeUpstreamDataPlaneWithProtocolForModelDetailed 是带诊断分类的内部入口：在既有
+// 发送/判定语义逐字不变的前提下，把失败点归类为 probeFailureClass 交给调用方。
+// diag 只带分类枚举，绝不携带响应体原文、错误文案或凭据；成功时为零值（无失败）。
+//
+// 本函数与薄包装 probeUpstreamDataPlaneWithProtocolForModel 共用同一实现，5 处既有
+// 调用表达式无需改动（薄包装丢弃 diag）。
+func (p *AccountHealthRecoveryProbeService) probeUpstreamDataPlaneWithProtocolForModelDetailed(ctx context.Context, acc *Account, model string, forceChatCompletions bool) (ok bool, diag probeFailureClass, err error) {
 	if acc == nil {
-		return false, errors.New("probe account is nil")
+		return false, probeFailureBuildError, errors.New("probe account is nil")
 	}
 	// OpenAI OAuth/SetupToken 订阅号的 OpenAI APIKey 凭据恒为空（type!=apikey），
 	// 落原 APIKey 分支会报 "probe account has no api key" 走 degraded 到期恢复，账号
 	// 永远探不通。保留 OAuth 专用凭据路径（access_token + Codex 端点）。
 	if isOpenAIOAuthProbeAccount(acc) {
-		return p.probeOpenAIOAuthDataPlane(ctx, acc, model)
+		return p.probeOpenAIOAuthDataPlaneDetailed(ctx, acc, model)
 	}
 	// 显式 model 和 probeModelForAccount 都是已解析的上游模型名。Cursor 账号级探针
 	// 单独从其 model_mapping 取一个入站键，再解析为相同的上游名。
@@ -1472,7 +1483,7 @@ func (p *AccountHealthRecoveryProbeService) probeUpstreamDataPlaneWithProtocolFo
 		}
 	}
 	if model == "" {
-		return false, errors.New("probe account has no model to probe")
+		return false, probeFailureNoModel, errors.New("probe account has no model to probe")
 	}
 	upstreamModel := normalizeOpenAIModelForUpstream(acc, model)
 
@@ -1487,18 +1498,18 @@ func (p *AccountHealthRecoveryProbeService) probeUpstreamDataPlaneWithProtocolFo
 	// 返回明确 error，调用方失败关闭、保持停调，绝不 OpenAI fallback。
 	spec, family, err := buildRecoveryProbeRequestSpec(acc, upstreamModel, useResponses)
 	if err != nil {
-		return false, err
+		return false, probeFailureBuildError, err
 	}
 	// URL 安全校验放在拿到 spec.url 之后：Anthropic/Gemini/Grok 不能依赖 OpenAI base，
 	// base 获取与端点派生已全部交给共享 builder。
 	validated, err := cnValidateProbeURL(p.cfg, spec.url)
 	if err != nil {
-		return false, fmt.Errorf("invalid probe url: %w", err)
+		return false, probeFailureInvalidURL, fmt.Errorf("invalid probe url: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, spec.method, validated, bytes.NewReader(spec.body))
 	if err != nil {
-		return false, fmt.Errorf("build probe request: %w", err)
+		return false, probeFailureBuildError, fmt.Errorf("build probe request: %w", err)
 	}
 	for k, v := range spec.headers {
 		req.Header.Set(k, v)
@@ -1532,7 +1543,7 @@ func (p *AccountHealthRecoveryProbeService) probeUpstreamDataPlaneWithProtocolFo
 	resp, err := p.httpUpstream.DoWithTLS(req.WithContext(callCtx), proxyURL, acc.ID, acc.Concurrency, tlsProfile)
 	if err != nil {
 		// 传输失败与既有数据面探测同语义：上游不可达即不健康，保持停调（非降级）。
-		return false, nil
+		return false, probeFailureTransportError, nil
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -1540,23 +1551,31 @@ func (p *AccountHealthRecoveryProbeService) probeUpstreamDataPlaneWithProtocolFo
 	if err != nil {
 		// 读取失败（如流出文本增量后连接中断）与传输失败同语义：不健康，保持停调。
 		// 不得拿已读到的部分字节判恢复成功，那是伪恢复证明。
-		return false, nil
+		return false, probeFailureTransportError, nil
 	}
 	// 成功判定按 family：anthropic/gemini 为 2xx + SSE 文本增量；openai 沿用
 	// evaluateProbeDataPlaneResponse（2xx + 合法 JSON + 无 error 信封 + 协议成功体）。
 	// 2xx 无文本增量/无成功体一律失败关闭。
 	if family == "anthropic" || family == "gemini" {
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return false, nil
+			return false, classifyProbeFailureStatus(resp.StatusCode), nil
 		}
 		for _, line := range bytes.Split(raw, []byte("\n")) {
 			if probeSSEDataHasText(family, string(line)) {
-				return true, nil
+				return true, "", nil
 			}
 		}
-		return false, nil
+		return false, probeFailureHTTP2xxButInvalid, nil
 	}
-	return evaluateProbeDataPlaneResponse(resp.StatusCode, raw, useResponses), nil
+	if evaluateProbeDataPlaneResponse(resp.StatusCode, raw, useResponses) {
+		return true, "", nil
+	}
+	// 非 2xx 用状态码分类；2xx 但 body 校验失败（空体/非 JSON/error 信封/无成功体）
+	// 归 http_2xx_but_invalid——这是「HTTP 成功但数据面不可用」，不是状态码类失败。
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return false, probeFailureHTTP2xxButInvalid, nil
+	}
+	return false, classifyProbeFailureStatus(resp.StatusCode), nil
 }
 
 // probeOpenAIOAuthDataPlane 对 OpenAI OAuth/SetupToken 订阅号做真实数据面探测。
@@ -1579,6 +1598,14 @@ func (p *AccountHealthRecoveryProbeService) probeUpstreamDataPlaneWithProtocolFo
 // （到期恢复，不伪造失败）；传输失败与上游拒绝按「不可达即不健康」返回 (false, nil)，
 // 保持停调（非降级）。
 func (p *AccountHealthRecoveryProbeService) probeOpenAIOAuthDataPlane(ctx context.Context, acc *Account, model string) (bool, error) {
+	ok, _, err := p.probeOpenAIOAuthDataPlaneDetailed(ctx, acc, model)
+	return ok, err
+}
+
+// probeOpenAIOAuthDataPlaneDetailed 是 OAuth 候选循环的带诊断版本：候选顺序、请求次数、
+// (false, nil) 返回语义逐字不变，仅在每次失败响应处先按状态码记下 diag，再走既有
+// classifyOpenAIOAuthProbeFailure 的 continue/return 判定；全部候选失败时带出最后一次分类。
+func (p *AccountHealthRecoveryProbeService) probeOpenAIOAuthDataPlaneDetailed(ctx context.Context, acc *Account, model string) (ok bool, diag probeFailureClass, err error) {
 	// 候选列表：调用方显式传入的 model 优先（模型级限流恢复通道据此探活具体 model，避免被
 	// "另一个模型"的探活误清）；其次熔断 state 记录的触发模型；再否则取管理员维护的账号
 	// model_mapping 解析出的全部候选（见 openAIOAuthProbeCandidates）。
@@ -1587,7 +1614,7 @@ func (p *AccountHealthRecoveryProbeService) probeOpenAIOAuthDataPlane(ctx contex
 	// 恒得 400 model-not-found ⇒ 账号恒判不健康 ⇒ 永远卡在"探测中，无法自动回池"。
 	candidates := openAIOAuthProbeCandidates(acc, model)
 	if len(candidates) == 0 {
-		return false, errors.New("probe account has no model to probe")
+		return false, probeFailureNoModel, errors.New("probe account has no model to probe")
 	}
 	// 候选上限：OAuth/Codex 上游每个候选都是一次真实订阅出站请求（比 devin 贵），按字典序
 	// 取前 openAIOAuthProbeMaxCandidates 个试（名单里更靠后的模型本轮轮不到）。
@@ -1605,6 +1632,7 @@ func (p *AccountHealthRecoveryProbeService) probeOpenAIOAuthDataPlane(ctx contex
 	}
 
 	var lastReason string
+	var lastDiag probeFailureClass
 	attempted := 0
 	for _, candidate := range candidates {
 		attempted++
@@ -1612,7 +1640,7 @@ func (p *AccountHealthRecoveryProbeService) probeOpenAIOAuthDataPlane(ctx contex
 		// 不试下一个候选，走既有 degraded 语义（返回 error ⇒ 到期恢复，不伪造失败）。
 		req, err := buildOpenAIOAuthProbeRequest(ctx, p.accountRepo, acc, candidate)
 		if err != nil {
-			return false, err
+			return false, probeFailureBuildError, err
 		}
 
 		callCtx, cancel := context.WithTimeout(ctx, accountHealthProbeDataPlaneTimeout)
@@ -1621,7 +1649,7 @@ func (p *AccountHealthRecoveryProbeService) probeOpenAIOAuthDataPlane(ctx contex
 			cancel()
 			// 传输失败与既有数据面探测同语义：上游不可达即不健康，保持停调（非降级）。
 			// 传输错误是账号级失败（换模型也没用）⇒ 不再试其它候选。
-			return false, nil
+			return false, probeFailureTransportError, nil
 		}
 		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, accountHealthProbeDataPlaneMaxBodyBytes))
 		_ = resp.Body.Close()
@@ -1629,17 +1657,20 @@ func (p *AccountHealthRecoveryProbeService) probeOpenAIOAuthDataPlane(ctx contex
 		if readErr != nil {
 			// 合法 completed 帧后若跟非 EOF 读错误，与传输失败同语义：不健康、保持停调。
 			// 不得拿已读到的部分字节判恢复成功（伪恢复证明）。
-			return false, nil
+			return false, probeFailureTransportError, nil
 		}
 
 		if probeOpenAIOAuthResponseOK(resp.StatusCode, raw) {
-			return true, nil
+			return true, "", nil
 		}
 
+		// 先按状态码记下本次失败的诊断分类，再走既有模型级/账号级判定：分类不改变
+		// continue/return 语义，仅沿调用链带出，最终失败带出最后一次响应的分类。
+		lastDiag = classifyProbeFailureStatus(resp.StatusCode)
 		lastReason = fmt.Sprintf("model %q: status %d", candidate, resp.StatusCode)
 		if classifyOpenAIOAuthProbeFailure(resp.StatusCode, raw) != openAIOAuthProbeFailureModelLevel {
 			// 账号级失败（401/429/5xx 等）⇒ 换模型也没用 ⇒ 立即结束，保持停调。
-			return false, nil
+			return false, lastDiag, nil
 		}
 		// 模型级失败（上游禁掉了这个模型）⇒ 换下一个候选继续试。
 	}
@@ -1651,7 +1682,7 @@ func (p *AccountHealthRecoveryProbeService) probeOpenAIOAuthDataPlane(ctx contex
 		zap.Int("candidates", attempted),
 		zap.String("last_failure", lastReason),
 	)
-	return false, nil
+	return false, lastDiag, nil
 }
 
 // probeModelForAccount 取探测模型：熔断 state 记录的 Model 优先，其次账号自己维护的

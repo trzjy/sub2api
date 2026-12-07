@@ -142,9 +142,11 @@ func (p *AccountHealthRecoveryProbeService) probeRecoveryAccount(ctx context.Con
 }
 
 func (p *AccountHealthRecoveryProbeService) runQuotaComponent(ctx context.Context, acc *Account, gen int64, kind string) {
-	ok, err := p.probeQuotaComponent(ctx, acc, kind)
+	ok, diag, err := p.probeQuotaComponentWithDiag(ctx, acc, kind)
 	switch {
 	case err != nil:
+		// 构造阶段失败：补一条仅枚举、脱敏的 warn；原 error 记录与续期逐字不变。
+		p.logRecoveryProbeFailureWarn(acc, recoveryProbeComponentQuota, "kind", kind, diag)
 		logger.L().Info("account_recovery_quota_probe_uncertain",
 			zap.Int64("account_id", acc.ID), zap.Error(err))
 		p.rescheduleComponent(ctx, acc.ID, recoveryProbeComponentQuota, gen, time.Now().Add(recoveryQuotaProbeCadence))
@@ -157,18 +159,26 @@ func (p *AccountHealthRecoveryProbeService) runQuotaComponent(ctx context.Contex
 			p.afterRecovered(acc.ID)
 		}
 	default:
+		// 只有数据面失败带出的分类才记 warn；专用额度观测失败（如 balance 502 的
+		// Valid:true + Error）无数据面 diag，保持空分类、不新造分类、不记新日志。
+		if diag != "" {
+			p.logRecoveryProbeFailureWarn(acc, recoveryProbeComponentQuota, "kind", kind, diag)
+		}
 		p.rescheduleComponent(ctx, acc.ID, recoveryProbeComponentQuota, gen, time.Now().Add(recoveryQuotaProbeCadence))
 	}
 }
 
 func (p *AccountHealthRecoveryProbeService) runTransportComponent(ctx context.Context, acc *Account, gen int64, mode string) {
-	ok, err := p.probeUpstream(ctx, acc)
+	ok, diag, err := p.probeRecoveryUpstreamWithDiag(ctx, acc)
 	cadence := recoveryUnavailableCadence
 	if mode == recoveryModeTransient {
 		cadence = recoveryTransientCadence
 	}
 	switch {
 	case err != nil:
+		// 构造阶段失败（no_model/build_error/invalid_url）：额外补一条仅枚举、脱敏的
+		// warn；原 Info(zap.Error(err)) 是已知遗留泄漏口，本轮不改，续期逐字不变。
+		p.logRecoveryProbeFailureWarn(acc, recoveryProbeComponentTransport, "mode", mode, diag)
 		logger.L().Info("account_recovery_transport_probe_uncertain",
 			zap.Int64("account_id", acc.ID), zap.Error(err))
 		p.rescheduleComponent(ctx, acc.ID, recoveryProbeComponentTransport, gen, time.Now().Add(cadence))
@@ -181,68 +191,129 @@ func (p *AccountHealthRecoveryProbeService) runTransportComponent(ctx context.Co
 			p.afterRecovered(acc.ID)
 		}
 	default:
+		p.logRecoveryProbeFailureWarn(acc, recoveryProbeComponentTransport, "mode", mode, diag)
 		p.rescheduleComponent(ctx, acc.ID, recoveryProbeComponentTransport, gen, time.Now().Add(cadence))
 	}
 }
 
-// probeQuotaComponent 按 kind 执行额度探测。
+// logRecoveryProbeFailureWarn 记一条只含枚举的运维面板可见 warn。
+// message 必须自带分类枚举（面板只渲染 row.message，分类只放结构化字段管理员看不到）；
+// 结构化字段只放归一化白名单值与分类，不写响应体、错误文案、凭据、带 key URL、attempt
+// 或代际号。
+func (p *AccountHealthRecoveryProbeService) logRecoveryProbeFailureWarn(acc *Account, component, enumField, enumValue string, diag probeFailureClass) {
+	// 显式排除的路径（Cursor Connect AgentRun、专用额度观测如 balance/antigravity/cursor key）
+	// 不产出本诊断，diag 为空 → 静默，不得把空值转成 unknown warn（违背方案日志边界）。
+	// 既有 uncertain/续期行为由调用方各自保留，本 helper 只负责"有诊断才记"。
+	if diag == "" {
+		return
+	}
+	class := string(diag)
+	logger.L().Warn("recovery probe failed: "+class,
+		zap.Int64("account_id", acc.ID),
+		zap.String("component", component),
+		zap.String(enumField, normalizeProbeDiagnosticEnum(enumValue)),
+		zap.String("diagnostic_class", class),
+		zap.String("result", "probe_not_ok"))
+}
+
+// probeRecoveryUpstreamWithDiag 在通用数据面链路上取 B 卡 Detailed 入口的失败诊断分类；
+// 专用链路（Cursor Connect 会话型 / codebuddy / devin）与传输未配置仍走既有 probeUpstream，
+// 探测分派、请求形状与次数逐字不变（这些链路不产出诊断分类）。
+//
+// Cursor 必须按形态二分，不能按 Platform 一刀切：Cursor Connect 会话型走原生 AgentRun
+// （不产出本诊断，排除）；Cursor APIKey 反代型落回共享数据面（forced Chat Completions），
+// 会产出诊断，必须走 Detailed 并保留与转发同源的 forced-CC 判据。
+func (p *AccountHealthRecoveryProbeService) probeRecoveryUpstreamWithDiag(ctx context.Context, acc *Account) (bool, probeFailureClass, error) {
+	if p.httpUpstream == nil || p.cfg == nil || acc == nil ||
+		isCodeBuddyPlatformAccount(acc) || isCodeBuddyShadowAccount(acc) ||
+		acc.Platform == PlatformDevin ||
+		(acc.Platform == PlatformCursor && acc.IsCursorConnectSessionAccount()) {
+		ok, err := p.probeUpstream(ctx, acc)
+		return ok, "", err
+	}
+	forceChatCompletions := false
+	if acc.Platform == PlatformCursor {
+		// 与 probeCursorUpstream 的 OpenAI 兼容型分支同源判据，逐字复用转发侧 SSOT。
+		forceChatCompletions = shouldForwardOpenAIResponsesViaRawChatCompletions(acc)
+	}
+	return p.probeUpstreamDataPlaneWithProtocolForModelDetailed(ctx, acc, "", forceChatCompletions)
+}
+
+// probeQuotaComponent 按 kind 执行额度探测（既有签名被既有测试直接调用，保持薄包装）。
 //   - quota：底层真实额度查询（balance_probe / antigravity / cursor key）；
 //   - actual：实际数据面调用；
 //   - both：两项都做、都成功才算成功（R2）。
 func (p *AccountHealthRecoveryProbeService) probeQuotaComponent(ctx context.Context, acc *Account, kind string) (bool, error) {
-	if kind == recoveryKindActual || kind == "" {
-		return p.probeUpstream(ctx, acc)
-	}
-	quotaOK, err := p.probeQuotaSignal(ctx, acc)
-	if err != nil {
-		return false, err
-	}
-	if kind != recoveryKindBoth {
-		return quotaOK, nil
-	}
-	if !quotaOK {
-		return false, nil
-	}
-	return p.probeUpstream(ctx, acc)
+	ok, _, err := p.probeQuotaComponentWithDiag(ctx, acc, kind)
+	return ok, err
 }
 
+// probeQuotaComponentWithDiag 与薄包装共用同一实现，额外沿调用链带出数据面失败分类；
+// (bool, error) 与请求次数逐字不变。
+func (p *AccountHealthRecoveryProbeService) probeQuotaComponentWithDiag(ctx context.Context, acc *Account, kind string) (bool, probeFailureClass, error) {
+	if kind == recoveryKindActual || kind == "" {
+		return p.probeRecoveryUpstreamWithDiag(ctx, acc)
+	}
+	quotaOK, diag, err := p.probeQuotaSignalWithDiag(ctx, acc)
+	if err != nil {
+		return false, diag, err
+	}
+	if kind != recoveryKindBoth {
+		return quotaOK, diag, nil
+	}
+	if !quotaOK {
+		// 短路保留 probeQuotaSignal 已获得的 diag：数据面失败有分类，专用额度观测无分类。
+		return false, diag, nil
+	}
+	return p.probeRecoveryUpstreamWithDiag(ctx, acc)
+}
+
+// probeQuotaSignal 保持既有签名，薄包装丢弃 diag。
 func (p *AccountHealthRecoveryProbeService) probeQuotaSignal(ctx context.Context, acc *Account) (bool, error) {
+	ok, _, err := p.probeQuotaSignalWithDiag(ctx, acc)
+	return ok, err
+}
+
+func (p *AccountHealthRecoveryProbeService) probeQuotaSignalWithDiag(ctx context.Context, acc *Account) (bool, probeFailureClass, error) {
 	if acc.BalanceProbeConfig().Enabled {
 		if p.balanceProbe == nil {
-			return false, fmt.Errorf("balance probe service is not wired")
+			return false, "", fmt.Errorf("balance probe service is not wired")
 		}
 		res, err := p.balanceProbe.Query(ctx, acc.ID)
 		if err != nil {
-			return false, err
+			return false, "", err
 		}
 		if res == nil {
-			return false, fmt.Errorf("balance probe returned nil result")
+			return false, "", fmt.Errorf("balance probe returned nil result")
 		}
-		return res.Success && res.Valid && res.Remaining != nil && *res.Remaining > 0, nil
+		// 专用额度观测失败无数据面 diag：保持空分类，不新造分类。
+		return res.Success && res.Valid && res.Remaining != nil && *res.Remaining > 0, "", nil
 	}
 	switch {
 	case acc.Platform == PlatformAntigravity:
 		if p.antigravityQuota == nil || p.antigravityTokens == nil {
-			return false, fmt.Errorf("antigravity quota probe is not wired")
+			return false, "", fmt.Errorf("antigravity quota probe is not wired")
 		}
 		proxyURL := ""
 		if acc.Proxy != nil {
 			proxyURL = acc.Proxy.URL()
 		}
 		// 账号级停调由账号任一真实用户额度 bucket 证明；模型级恢复会单独传入精确 scope。
-		return p.antigravityQuota.ProbeUserQuota(ctx, acc, proxyURL, "", p.antigravityTokens)
+		ok, err := p.antigravityQuota.ProbeUserQuota(ctx, acc, proxyURL, "", p.antigravityTokens)
+		return ok, "", err
 	case acc.Platform == PlatformCursor && acc.QuotaKeyID != nil && *acc.QuotaKeyID > 0:
 		if p.cursorEntry == nil {
-			return false, fmt.Errorf("cursor quota probe is not wired")
+			return false, "", fmt.Errorf("cursor quota probe is not wired")
 		}
 		info, err := p.cursorEntry.ProbeKeyQuota(ctx, *acc.QuotaKeyID)
 		if err != nil {
-			return false, err
+			return false, "", err
 		}
-		return cursorQuotaObservationAvailable(info)
+		ok, err := cursorQuotaObservationAvailable(info)
+		return ok, "", err
 	}
 	// 无额度入口：退化为实际调用（用户裁定 5）。
-	return p.probeUpstream(ctx, acc)
+	return p.probeRecoveryUpstreamWithDiag(ctx, acc)
 }
 
 func cursorQuotaObservationAvailable(info *KeyQuotaLookupInfo) (bool, error) {
