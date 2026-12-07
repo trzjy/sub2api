@@ -3685,3 +3685,458 @@ func TestSweepF3RecoveryTransientReasonLogged(t *testing.T) {
 	require.Equal(t, 1, counts["cn_quota_403_recovery_fast_retry_exhausted"])
 	require.Equal(t, 1, counts["cn_quota_403_recovery_probe_result"])
 }
+
+// ---------- F3 逐模型探测与模型级限流（派发单 F3MULTI-A）----------
+
+// f3MultiUpstream 按请求体里的 model 名返回预置状态码，并记录实际发出的模型名，
+// 用于断言"真的一模型一请求"而非仅断言调用次数。
+type f3MultiUpstream struct {
+	mu           sync.Mutex
+	status       map[string]int
+	failText     string
+	sent         []string
+	contentTypes []string
+}
+
+func (u *f3MultiUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	return u.serve(req)
+}
+
+func (u *f3MultiUpstream) DoWithTLS(req *http.Request, _ string, _ int64, _ int, _ *tlsfingerprint.Profile) (*http.Response, error) {
+	return u.serve(req)
+}
+
+func (u *f3MultiUpstream) serve(req *http.Request) (*http.Response, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	var payload struct {
+		Model string `json:"model"`
+	}
+	if req.Body != nil {
+		raw, _ := io.ReadAll(req.Body)
+		_ = json.Unmarshal(raw, &payload)
+	}
+	u.sent = append(u.sent, payload.Model)
+	u.contentTypes = append(u.contentTypes, req.Header.Get("Content-Type"))
+	if u.failText != "" {
+		return nil, errors.New(u.failText)
+	}
+	status := u.status[payload.Model]
+	if status == 0 {
+		status = http.StatusOK
+	}
+	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+}
+
+func (u *f3MultiUpstream) models() []string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return append([]string(nil), u.sent...)
+}
+
+func (u *f3MultiUpstream) contentTypesSnapshot() []string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return append([]string(nil), u.contentTypes...)
+}
+
+// f3MultiAlertStore 给模型告警 fire 注入错误（fake store），同时保留账号级告警行为。
+type f3MultiAlertStore struct {
+	*fakeQuotaAlertStore
+	mu         sync.Mutex
+	createErr  error
+	createCall int
+}
+
+func (s *f3MultiAlertStore) CreateAlertEvent(ctx context.Context, e *OpsAlertEvent) (*OpsAlertEvent, error) {
+	s.mu.Lock()
+	s.createCall++
+	err := s.createErr
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return s.fakeQuotaAlertStore.CreateAlertEvent(ctx, e)
+}
+
+// modelProbeModels 返回已 fire 的模型级告警里的模型名（按创建顺序）。
+func (s *f3MultiAlertStore) modelProbeModels() []string {
+	s.fakeQuotaAlertStore.mu.Lock()
+	defer s.fakeQuotaAlertStore.mu.Unlock()
+	out := make([]string, 0, len(s.fakeQuotaAlertStore.events))
+	for _, ev := range s.fakeQuotaAlertStore.events {
+		if ev.Dimensions[freshnessDimKind] == "model_probe_failed" {
+			model, _ := ev.Dimensions["model"].(string)
+			out = append(out, model)
+		}
+	}
+	return out
+}
+
+type f3MultiRateLimitCall struct {
+	accountID int64
+	model     string
+	resetAt   time.Time
+	reason    string
+}
+
+// f3MultiRepo 包装既有 F3 fake，补上模型级限流写入记录与候选查询（镜像 SQL 的
+// probe_due_at <= now 谓词；due 直接用生产 ModelProbeDue 计算）。
+type f3MultiRepo struct {
+	*quotaLifecycleFakeRepo
+	mu        sync.Mutex
+	calls     []f3MultiRateLimitCall
+	setErr    error
+	setErrFor string
+}
+
+func (r *f3MultiRepo) SetModelRateLimit(_ context.Context, id int64, model string, resetAt time.Time, reason ...string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rsn := ""
+	if len(reason) > 0 {
+		rsn = reason[0]
+	}
+	r.calls = append(r.calls, f3MultiRateLimitCall{accountID: id, model: model, resetAt: resetAt, reason: rsn})
+	if r.setErr != nil && (r.setErrFor == "" || r.setErrFor == model) {
+		return r.setErr
+	}
+	return nil
+}
+
+func (r *f3MultiRepo) rateLimitCalls() []f3MultiRateLimitCall {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]f3MultiRateLimitCall(nil), r.calls...)
+}
+
+func (r *f3MultiRepo) ListModelRateLimitProbeDue(_ context.Context, now time.Time, limit int) ([]ModelProbeTask, error) {
+	r.mu.Lock()
+	calls := append([]f3MultiRateLimitCall(nil), r.calls...)
+	r.mu.Unlock()
+	if limit <= 0 {
+		limit = 200
+	}
+	out := make([]ModelProbeTask, 0, len(calls))
+	for _, call := range calls {
+		acc := r.accounts[call.accountID]
+		owned, due := ModelProbeDue(acc, call.model, call.reason, call.resetAt, false, quotaLifecycleBase)
+		if !owned || due.After(now) {
+			continue
+		}
+		out = append(out, ModelProbeTask{
+			AccountID: call.accountID,
+			Scope:     call.model,
+			Entry:     map[string]any{ModelRateLimitProbeDueKey: due.UTC().Format(time.RFC3339Nano)},
+		})
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+type f3MultiFixture struct {
+	svc      *CNQuotaLifecycleService
+	acc      *Account
+	repo     *f3MultiRepo
+	upstream *f3MultiUpstream
+	alerts   *f3MultiAlertStore
+	rec      *http403RecoveryRecord
+	now      time.Time
+}
+
+func newF3MultiAccount(id int64, withModels bool) *Account {
+	creds := map[string]any{
+		"api_key":  "f3multi-test-key",
+		"base_url": "https://api.example.test/v1",
+	}
+	if withModels {
+		creds["model_mapping"] = map[string]any{"in-a": "model-a", "in-b": "model-b"}
+	}
+	return &Account{
+		ID: id, Platform: PlatformDeepseek, Type: AccountTypeAPIKey, Status: StatusActive,
+		Credentials: creds, Extra: map[string]any{},
+	}
+}
+
+func newF3MultiFixture(t *testing.T, id int64, status map[string]int) *f3MultiFixture {
+	t.Helper()
+	acc := newF3MultiAccount(id, true)
+	repo := &f3MultiRepo{quotaLifecycleFakeRepo: newQuotaLifecycleFakeRepo(acc)}
+	upstream := &f3MultiUpstream{status: status}
+	alerts := &f3MultiAlertStore{fakeQuotaAlertStore: &fakeQuotaAlertStore{}}
+	svc := NewCNQuotaLifecycleService(repo, upstream, &config.Config{}, alerts)
+	now := quotaLifecycleBase
+	require.NoError(t, repo.Mark403PausedWithRecovery(context.Background(), acc.ID, now.Add(time.Hour), 1, "f3", "403", nil))
+	rec := repo.f3Records[acc.ID]
+	require.NotNil(t, rec)
+	return &f3MultiFixture{svc: svc, acc: acc, repo: repo, upstream: upstream, alerts: alerts, rec: rec, now: now}
+}
+
+// f3MultiLogEntries 解析 slog JSON 日志，返回指定 msg 的条目列表。
+func f3MultiLogEntries(buf *bytes.Buffer, msg string) []map[string]any {
+	out := make([]map[string]any, 0)
+	for _, line := range bytes.Split(bytes.TrimSpace(buf.Bytes()), []byte("\n")) {
+		if len(line) == 0 {
+			continue
+		}
+		var entry map[string]any
+		if json.Unmarshal(line, &entry) != nil {
+			continue
+		}
+		if got, _ := entry["msg"].(string); got == msg {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+// TestF3MultiModelDispatch 覆盖派发单测试要求 1-8：逐模型实际发出的模型名、归类、
+// 模型级限流/告警、解冻三件套的"全部成功才解冻"铁律、CAS 冲突与空候选回退。
+func TestF3MultiModelDispatch(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("1_two_models_success_and_404", func(t *testing.T) {
+		f := newF3MultiFixture(t, 9101, map[string]int{"model-a": http.StatusOK, "model-b": http.StatusNotFound})
+		require.NoError(t, f.svc.sweepF3RecoveryAccount(ctx, f.acc, f.rec, f.now))
+
+		require.Equal(t, []string{"model-a", "model-b"}, f.upstream.models(), "两个候选都必须实际发出请求且顺序与 probeModelUpstreams 一致")
+		require.Equal(t, []string{"application/json", "application/json"}, f.upstream.contentTypesSnapshot(), "JSON body 必须带 Content-Type，否则上游可能误判模型不可用")
+		calls := f.repo.rateLimitCalls()
+		require.Len(t, calls, 1)
+		require.Equal(t, "model-b", calls[0].model)
+		require.Equal(t, f.now.Add(modelRateLimitProbeUnavailableCadence), calls[0].resetAt)
+		require.Equal(t, "f3_probe_model_unavailable:unclassified:404", calls[0].reason)
+		require.Equal(t, []string{"model-b"}, f.alerts.modelProbeModels(), "成功模型不得告警")
+		require.Equal(t, StatusActive, f.acc.Status)
+		require.Empty(t, f.acc.ErrorMessage)
+		require.Nil(t, f.repo.f3Records[f.acc.ID])
+	})
+
+	t.Run("2_all_model_level_failures", func(t *testing.T) {
+		f := newF3MultiFixture(t, 9102, map[string]int{"model-a": http.StatusNotFound, "model-b": http.StatusTooManyRequests})
+		require.NoError(t, f.svc.sweepF3RecoveryAccount(ctx, f.acc, f.rec, f.now))
+
+		require.Equal(t, []string{"model-a", "model-b"}, f.upstream.models())
+		calls := f.repo.rateLimitCalls()
+		require.Len(t, calls, 2)
+		require.Equal(t, "model-a", calls[0].model)
+		require.Equal(t, "f3_probe_model_unavailable:unclassified:404", calls[0].reason)
+		require.Equal(t, "model-b", calls[1].model)
+		require.Equal(t, "f3_probe_model_unavailable:rate_429:429", calls[1].reason)
+		require.Equal(t, []string{"model-a", "model-b"}, f.alerts.modelProbeModels())
+		require.Equal(t, StatusActive, f.acc.Status)
+		require.Empty(t, f.acc.ErrorMessage, "模型级失败不得写账号级 error")
+		require.Zero(t, f.repo.setErrorCalls)
+		require.Nil(t, f.repo.f3Records[f.acc.ID])
+	})
+
+	t.Run("3_all_account_level_failures_handoff", func(t *testing.T) {
+		f := newF3MultiFixture(t, 9103, map[string]int{"model-a": http.StatusUnauthorized, "model-b": http.StatusForbidden})
+		require.NoError(t, f.svc.sweepF3RecoveryAccount(ctx, f.acc, f.rec, f.now))
+
+		require.Equal(t, []string{"model-a", "model-b"}, f.upstream.models())
+		require.Empty(t, f.repo.rateLimitCalls(), "账号级失败不得写模型级限流")
+		require.Empty(t, f.alerts.modelProbeModels(), "handoff 场景不得 fire 逐模型告警（会悬空）")
+		require.Equal(t, StatusError, f.acc.Status, "走代表结果的 401 handoff，账号不解冻")
+		require.Contains(t, f.acc.ErrorMessage, "401 authentication failed")
+	})
+
+	t.Run("4_mixed_401_and_404_is_model_scoped", func(t *testing.T) {
+		f := newF3MultiFixture(t, 9104, map[string]int{"model-a": http.StatusUnauthorized, "model-b": http.StatusNotFound})
+		require.NoError(t, f.svc.sweepF3RecoveryAccount(ctx, f.acc, f.rec, f.now))
+
+		require.Equal(t, []string{"model-a", "model-b"}, f.upstream.models())
+		calls := f.repo.rateLimitCalls()
+		require.Len(t, calls, 2)
+		require.Equal(t, "model-a", calls[0].model)
+		require.Equal(t, "f3_probe_model_unavailable:auth_401:401", calls[0].reason)
+		require.Equal(t, "model-b", calls[1].model)
+		require.Equal(t, []string{"model-a", "model-b"}, f.alerts.modelProbeModels())
+		require.Equal(t, StatusActive, f.acc.Status)
+		require.Empty(t, f.acc.ErrorMessage)
+	})
+
+	t.Run("5_rate_limit_write_failure_keeps_frozen", func(t *testing.T) {
+		f := newF3MultiFixture(t, 9105, map[string]int{"model-a": http.StatusOK, "model-b": http.StatusNotFound})
+		f.repo.setErr = errors.New("rate limit write failed")
+		f.repo.setErrFor = "model-b"
+		require.NoError(t, f.svc.sweepF3RecoveryAccount(ctx, f.acc, f.rec, f.now))
+
+		require.Equal(t, []string{"model-a", "model-b"}, f.upstream.models())
+		require.Len(t, f.repo.rateLimitCalls(), 1, "写失败立即短路，后续模型不再写；解冻三件套不执行")
+		require.Empty(t, f.alerts.modelProbeModels(), "限流未全成功不得 fire 告警")
+		require.Equal(t, StatusError, f.acc.Status, "限流写失败不得解冻")
+		require.NotNil(t, f.repo.f3Records[f.acc.ID], "F3 记录必须保留待下一轮 sweep")
+	})
+
+	t.Run("6_alert_fire_error_keeps_frozen", func(t *testing.T) {
+		f := newF3MultiFixture(t, 9106, map[string]int{"model-a": http.StatusOK, "model-b": http.StatusNotFound})
+		f.alerts.createErr = errors.New("model alert store unavailable")
+		require.NoError(t, f.svc.sweepF3RecoveryAccount(ctx, f.acc, f.rec, f.now))
+
+		require.Equal(t, []string{"model-a", "model-b"}, f.upstream.models())
+		require.Len(t, f.repo.rateLimitCalls(), 1)
+		require.Equal(t, 1, f.alerts.createCall, "告警错误必须透传而非忽略")
+		require.Equal(t, StatusError, f.acc.Status, "告警失败不得解冻")
+		require.NotNil(t, f.repo.f3Records[f.acc.ID])
+	})
+
+	t.Run("7_cas_conflict_discarded", func(t *testing.T) {
+		f := newF3MultiFixture(t, 9107, map[string]int{"model-a": http.StatusOK, "model-b": http.StatusNotFound})
+		// 推进全局 revision 但不改账号快照里的 rec.StateRevision：stale 核验通过，
+		// ClearHTTP403RecoveryIfOwned 的 CAS 三条件失配（模拟在途状态写入）。
+		f.repo.f3GlobalRev[f.acc.ID]++
+		require.NoError(t, f.svc.sweepF3RecoveryAccount(ctx, f.acc, f.rec, f.now))
+
+		require.Equal(t, []string{"model-a", "model-b"}, f.upstream.models())
+		require.Len(t, f.repo.rateLimitCalls(), 1)
+		require.Equal(t, []string{"model-b"}, f.alerts.modelProbeModels())
+		require.Zero(t, f.repo.f3ClearCalls, "CAS 冲突不得计入清除")
+		require.NotNil(t, f.repo.f3Records[f.acc.ID], "CAS 冲突按既有语义丢弃本次结果")
+		require.Equal(t, StatusError, f.acc.Status)
+	})
+
+	t.Run("8_empty_candidates_legacy_path", func(t *testing.T) {
+		acc := newF3MultiAccount(9108, false)
+		repo := &f3MultiRepo{quotaLifecycleFakeRepo: newQuotaLifecycleFakeRepo(acc)}
+		upstream := &f3MultiUpstream{status: map[string]int{}}
+		alerts := &f3MultiAlertStore{fakeQuotaAlertStore: &fakeQuotaAlertStore{}}
+		svc := NewCNQuotaLifecycleService(repo, upstream, &config.Config{}, alerts)
+		now := quotaLifecycleBase
+		require.NoError(t, repo.Mark403PausedWithRecovery(ctx, acc.ID, now.Add(time.Hour), 1, "f3", "403", nil))
+		rec := repo.f3Records[acc.ID]
+		legacyCalls := 0
+		svc.SetQuotaF3ProbeOverride(func(context.Context, *Account) (f3ProbeResponseClass, int, []byte, error) {
+			legacyCalls++
+			return f3ProbeRecovered2xx, http.StatusOK, []byte("{}"), nil
+		})
+
+		require.NoError(t, svc.sweepF3RecoveryAccount(ctx, acc, rec, now))
+
+		require.Equal(t, 1, legacyCalls, "空候选必须走既有单探针路径")
+		require.Empty(t, upstream.models(), "空候选不得发逐模型请求")
+		require.Empty(t, repo.rateLimitCalls())
+		require.Empty(t, alerts.modelProbeModels())
+		require.Equal(t, StatusActive, acc.Status, "既有 2xx 分支仍解冻")
+	})
+}
+
+// TestF3MultiModelTransportErrorTransient 验证传输错误归 f3ProbeTransient/Status=0，
+// 全账号级失败走原 handoff/fail-closed 语义且不泄漏 API key 原文。
+func TestF3MultiModelTransportErrorTransient(t *testing.T) {
+	f := newF3MultiFixture(t, 9110, nil)
+	f.upstream.failText = "dial tcp: connection refused"
+
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+
+	require.NoError(t, f.svc.sweepF3RecoveryAccount(context.Background(), f.acc, f.rec, f.now))
+
+	require.Equal(t, []string{"model-a", "model-b"}, f.upstream.models())
+	require.Empty(t, f.repo.rateLimitCalls())
+	require.Empty(t, f.alerts.modelProbeModels())
+	require.Equal(t, StatusError, f.acc.Status)
+	modelResults := f3MultiLogEntries(&buf, "cn_quota_403_recovery_probe_model_result")
+	require.Len(t, modelResults, 2)
+	for _, entry := range modelResults {
+		require.Equal(t, string(f3ProbeTransient), entry["response_class"])
+		require.Equal(t, float64(0), entry["status"])
+	}
+	require.NotContains(t, buf.String(), "f3multi-test-key", "日志不得泄漏 API key")
+	require.NotContains(t, buf.String(), "connection refused", "日志不得记录传输错误原文")
+}
+
+// TestF3MultiModelRateLimitProbeDue 覆盖派发单测试要求 9：失败模型限流条目带有
+// probe_due_at 排程，并进入 ListModelRateLimitProbeDue 候选集。
+func TestF3MultiModelRateLimitProbeDue(t *testing.T) {
+	f := newF3MultiFixture(t, 9111, map[string]int{"model-a": http.StatusOK, "model-b": http.StatusNotFound})
+	require.NoError(t, f.svc.sweepF3RecoveryAccount(context.Background(), f.acc, f.rec, f.now))
+
+	calls := f.repo.rateLimitCalls()
+	require.Len(t, calls, 1)
+	owned, due := ModelProbeDue(f.acc, calls[0].model, calls[0].reason, calls[0].resetAt, false, f.now)
+	require.True(t, owned)
+	require.Equal(t, f.now.Add(modelRateLimitProbeUnavailableCadence), due)
+
+	tasks, err := f.repo.ListModelRateLimitProbeDue(context.Background(), due, 10)
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+	require.Equal(t, f.acc.ID, tasks[0].AccountID)
+	require.Equal(t, "model-b", tasks[0].Scope)
+	require.NotEmpty(t, tasks[0].Entry[ModelRateLimitProbeDueKey], "限流条目必须带 probe_due_at 才能被候选 SQL 捞到")
+
+	tasksBefore, err := f.repo.ListModelRateLimitProbeDue(context.Background(), f.now, 10)
+	require.NoError(t, err)
+	require.Empty(t, tasksBefore, "due 未到不得提前进入候选")
+}
+
+// TestF3MultiModelFirstKeyConsumersUnchanged 覆盖派发单测试要求 10：首键 helper
+// 的两个消费方（402 冻结到期 runCompletionProbe / TH 确认探针）仍只探首键一次。
+func TestF3MultiModelFirstKeyConsumersUnchanged(t *testing.T) {
+	firstKey := cnQuotaLifecycleProbeModel(newF3MultiAccount(9112, true))
+	require.Equal(t, "model-a", firstKey)
+
+	t.Run("run_completion_probe_uses_first_key", func(t *testing.T) {
+		acc := newF3MultiAccount(91121, true)
+		upstream := &f3MultiUpstream{status: map[string]int{"model-a": http.StatusOK}}
+		svc := NewCNQuotaLifecycleService(newQuotaLifecycleFakeRepo(acc), upstream, &config.Config{}, &fakeQuotaAlertStore{})
+		res := svc.runCompletionProbe(context.Background(), acc)
+		require.Equal(t, f3ProbeRecovered2xx, res.Class)
+		require.Equal(t, []string{firstKey}, upstream.models(), "402 到期探针仍只探首键一次")
+	})
+
+	t.Run("th_confirmation_probe_uses_first_key", func(t *testing.T) {
+		acc := newF3MultiAccount(91122, true)
+		upstream := &f3MultiUpstream{status: map[string]int{"model-a": http.StatusOK}}
+		svc := NewCNQuotaLifecycleService(newQuotaLifecycleFakeRepo(acc), upstream, &config.Config{}, &fakeQuotaAlertStore{})
+		outcome, err := svc.probeTokenHarborExhaustion(context.Background(), acc)
+		require.NoError(t, err)
+		require.Equal(t, quotaProbeRecovered, outcome)
+		require.Equal(t, []string{firstKey}, upstream.models(), "TH 确认探针仍只探首键一次")
+	})
+}
+
+// TestF3MultiModelObservability 覆盖派发单测试要求 4：每个模型的 class/status 可见，
+// 解冻与保持冻结两种结局都有 probe_result 事件，且不记响应体/API key。
+func TestF3MultiModelObservability(t *testing.T) {
+	capture := func(f *f3MultiFixture) *bytes.Buffer {
+		buf := &bytes.Buffer{}
+		old := slog.Default()
+		slog.SetDefault(slog.New(slog.NewJSONHandler(buf, nil)))
+		t.Cleanup(func() { slog.SetDefault(old) })
+		require.NoError(t, f.svc.sweepF3RecoveryAccount(context.Background(), f.acc, f.rec, f.now))
+		return buf
+	}
+
+	t.Run("recovered", func(t *testing.T) {
+		f := newF3MultiFixture(t, 9121, map[string]int{"model-a": http.StatusOK, "model-b": http.StatusNotFound})
+		buf := capture(f)
+		entries := f3MultiLogEntries(buf, "cn_quota_403_recovery_probe_model_result")
+		require.Len(t, entries, 2)
+		require.Equal(t, "model-a", entries[0]["model"])
+		require.Equal(t, string(f3ProbeRecovered2xx), entries[0]["response_class"])
+		require.Equal(t, "model-b", entries[1]["model"])
+		require.Equal(t, string(f3ProbeUnclassified), entries[1]["response_class"])
+		require.Equal(t, float64(http.StatusNotFound), entries[1]["status"])
+		results := f3MultiLogEntries(buf, eventCNQuota403RecoveryProbeResult)
+		require.Len(t, results, 1)
+		require.Equal(t, "recovered", results[0]["result"])
+		require.NotContains(t, buf.String(), "f3multi-test-key")
+	})
+
+	t.Run("kept_frozen", func(t *testing.T) {
+		f := newF3MultiFixture(t, 9122, map[string]int{"model-a": http.StatusOK, "model-b": http.StatusNotFound})
+		f.repo.setErr = errors.New("write failed")
+		f.repo.setErrFor = "model-b"
+		buf := capture(f)
+		require.Len(t, f3MultiLogEntries(buf, "cn_quota_403_recovery_probe_model_result"), 2)
+		results := f3MultiLogEntries(buf, eventCNQuota403RecoveryProbeResult)
+		require.Len(t, results, 1)
+		require.Equal(t, "kept_for_sweep", results[0]["result"])
+		require.NotContains(t, buf.String(), "f3multi-test-key")
+	})
+}

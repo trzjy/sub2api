@@ -49,6 +49,7 @@ import (
 	"net/http"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1303,6 +1304,179 @@ const (
 	f3FastRetryBackoff = 2 * time.Second
 )
 
+// f3ModelProbeResult 是逐模型 F3 恢复探针的单模型结果：模型名 + 既有单探针结果结构。
+type f3ModelProbeResult struct {
+	Model  string
+	Result f3ProbeResult
+}
+
+// errF3ModelProbeUnavailable 是逐模型探针唯一的通用错误文本：构造/URL 校验/传输失败
+// 一律归 f3ProbeTransient + Status=0，绝不把 err 原文放进结果或日志（Gemini 探针把
+// API key 放在 URL 查询参数，传输错误原文会带出完整 URL）。
+var errF3ModelProbeUnavailable = errors.New("f3 model probe: request unavailable")
+
+// probeAllF3Models 对 probeModelUpstreams(account) 的每个上游模型各发一次最小恢复探针。
+// 唯一事实源是管理员维护的 credentials.model_mapping；返回顺序与候选一致，首个即代表结果。
+// 禁止调用 runCompletionPing：它内部自选首模型，会重复探同一个且探不到其它模型。
+func (s *CNQuotaLifecycleService) probeAllF3Models(ctx context.Context, account *Account) []f3ModelProbeResult {
+	models := probeModelUpstreams(account)
+	if len(models) == 0 {
+		return nil
+	}
+	results := make([]f3ModelProbeResult, 0, len(models))
+	for _, model := range models {
+		results = append(results, f3ModelProbeResult{
+			Model:  model,
+			Result: s.runF3ModelProbe(ctx, account, model),
+		})
+	}
+	return results
+}
+
+// runF3ModelProbe 复用 buildRecoveryProbeRequestSpec（Gemini/OpenAI/Anthropic 分派）+ 既有
+// DoWithTLS 出口对单个模型发最小请求；响应分类复用 classifyF3ProbeStatus。任何构造/传输
+// 错误只记通用错误，Status=0，不记录响应体原文与 API key。
+func (s *CNQuotaLifecycleService) runF3ModelProbe(ctx context.Context, account *Account, upstreamModel string) f3ProbeResult {
+	transient := func() f3ProbeResult {
+		return f3ProbeResult{Class: f3ProbeTransient, Status: 0, Err: errF3ModelProbeUnavailable}
+	}
+	if s == nil || account == nil || s.httpUpstream == nil || s.cfg == nil {
+		return transient()
+	}
+	spec, _, err := buildRecoveryProbeRequestSpec(account, upstreamModel, false)
+	if err != nil {
+		return transient()
+	}
+	normalized, err := cnValidateProbeURL(s.cfg, spec.url)
+	if err != nil {
+		return transient()
+	}
+	req, err := http.NewRequestWithContext(ctx, spec.method, normalized, strings.NewReader(string(spec.body)))
+	if err != nil {
+		return transient()
+	}
+	for k, v := range spec.headers {
+		req.Header.Set(k, v)
+	}
+	// 共享 builder 只带鉴权头，不带 Content-Type；这里补齐 JSON 出站形状
+	// （与既有 runCompletionPing 的 OpenAI 分支一致），再允许账号级覆盖。
+	req.Header.Set("Content-Type", "application/json")
+	account.ApplyHeaderOverrides(req.Header)
+	proxyURL := s.resolveAccountProxyURL(account)
+	callCtx, cancel := context.WithTimeout(ctx, probeRequestHardTimeout)
+	defer cancel()
+	resp, err := s.httpUpstream.DoWithTLS(req.WithContext(callCtx), proxyURL, account.ID, account.Concurrency, nil)
+	if err != nil {
+		return transient()
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	return f3ProbeResult{Class: classifyF3ProbeStatus(resp.StatusCode), Status: resp.StatusCode, Body: raw}
+}
+
+// f3ModelProbeIsAccountLevel 报告单模型结果是否为账号级信号：401/403/transient（含传输
+// 错误）为账号级；402/429、404、非 404 的 unclassified 等其它失败按模型级；2xx 为成功。
+func f3ModelProbeIsAccountLevel(class f3ProbeResponseClass) bool {
+	switch class {
+	case f3ProbeAuth401, f3ProbeStill403, f3ProbeTransient:
+		return true
+	default:
+		return false
+	}
+}
+
+// dispatchF3MultiModelResults 按逐模型结果分派（核心铁律）：
+//   - 全部账号级 → 代表结果走原 dispatchF3ProbeResult，不 fire 模型告警；
+//   - 其余 → 所有失败模型先写模型级限流 + fire 模型告警，全部成功后才解冻；
+//     任一失败保持账号级 F3 冻结与 F3 记录不动，留待下一轮 sweep。
+func (s *CNQuotaLifecycleService) dispatchF3MultiModelResults(ctx context.Context, account *Account, rec *http403RecoveryRecord, results []f3ModelProbeResult, now time.Time) {
+	if len(results) == 0 || rec == nil {
+		return
+	}
+	// 可观测：逐模型只记 class/status，不记响应体原文、不记 API key。
+	for _, mr := range results {
+		slog.Info("cn_quota_403_recovery_probe_model_result",
+			"account_id", account.ID, "generation", rec.Generation,
+			"model", mr.Model, "response_class", string(mr.Result.Class), "status", mr.Result.Status)
+	}
+
+	allAccountLevel := true
+	for _, mr := range results {
+		if !f3ModelProbeIsAccountLevel(mr.Result.Class) {
+			allAccountLevel = false
+			break
+		}
+	}
+	if allAccountLevel {
+		// handoff 后账号 error，无模型恢复候选，模型告警会悬空 → 不 fire。
+		s.dispatchF3ProbeResult(ctx, account, rec, results[0].Result, now)
+		return
+	}
+
+	failures := make([]f3ModelProbeResult, 0, len(results))
+	for _, mr := range results {
+		if mr.Result.Class != f3ProbeRecovered2xx {
+			failures = append(failures, mr)
+		}
+	}
+
+	keptForSweep := func(stage, model, reason string, err error) {
+		slog.Warn("cn_quota_403_recovery_model_action_failed",
+			"account_id", account.ID, "generation", rec.Generation,
+			"stage", stage, "model", model, "reason", reason, "error", err)
+		slog.Info(eventCNQuota403RecoveryProbeResult,
+			"account_id", account.ID, "generation", rec.Generation, "until", rec.Until,
+			"response_class", "model_scoped_kept", "result", "kept_for_sweep",
+			"failed_models", len(failures))
+	}
+	if s.accountRepo == nil {
+		keptForSweep("set_model_rate_limit", "", "account repo nil", nil)
+		return
+	}
+	// 铁律步骤 2：所有失败模型先写限流。
+	for _, mr := range failures {
+		reason := "f3_probe_model_unavailable:" + string(mr.Result.Class) + ":" + strconv.Itoa(mr.Result.Status)
+		if err := s.accountRepo.SetModelRateLimit(ctx, account.ID, mr.Model, now.Add(modelRateLimitProbeUnavailableCadence), reason); err != nil {
+			keptForSweep("set_model_rate_limit", mr.Model, reason, err)
+			return
+		}
+	}
+	// 铁律步骤 3：限流全成功后再 fire 模型告警（错误必须透传，不得忽略）。
+	for _, mr := range failures {
+		if err := s.ensureModelProbeAlertFiring(ctx, account, mr.Model, string(mr.Result.Class), mr.Result.Status); err != nil {
+			keptForSweep("ensure_model_probe_alert", mr.Model, string(mr.Result.Class), err)
+			return
+		}
+	}
+
+	// 铁律步骤 4：步骤 2、3 全部成功后才做解冻三件套。
+	cleared, err := s.f3Repo.ClearHTTP403RecoveryIfOwned(ctx, account.ID, rec.Generation)
+	if err != nil {
+		keptForSweep("clear_http403_recovery", "", "clear failed", err)
+		return
+	}
+	if !cleared {
+		// CAS 失配 → 既有语义：记录冲突事件并丢弃本次结果。
+		slog.Info(eventCNQuota403RecoveryCASConflict,
+			"account_id", account.ID, "generation", rec.Generation, "until", rec.Until,
+			"reason", "in-flight state write (generation/owner/revision mismatch) discarded")
+		slog.Info(eventCNQuota403RecoveryProbeResult,
+			"account_id", account.ID, "generation", rec.Generation, "until", rec.Until,
+			"response_class", "model_scoped", "result", "cas_conflict_discarded", "failed_models", len(failures))
+		return
+	}
+	if s.http403Counter != nil {
+		if rerr := s.http403Counter.ResetOpenAI403Count(ctx, account.ID); rerr != nil {
+			slog.Warn("cn_quota_403_recovery_counter_reset_failed", "account_id", account.ID, "error", rerr)
+		}
+	}
+	s.resolveQuotaAlert(ctx, account.ID)
+	slog.Info(eventCNQuota403RecoveryProbeResult,
+		"account_id", account.ID, "generation", rec.Generation, "until", rec.Until,
+		"response_class", f3EventResponseClassRecovered2xx, "result", "recovered",
+		"failed_models", len(failures), "model_count", len(results))
+}
+
 // sweepF3RecoveryAccount 对单个 F3 候选执行恢复探测并按 §3.3 逐条分派（派发单 1b/1c/1d）。
 func (s *CNQuotaLifecycleService) sweepF3RecoveryAccount(ctx context.Context, account *Account, rec *http403RecoveryRecord, now time.Time) error {
 	if s.f3Repo == nil {
@@ -1323,41 +1497,54 @@ func (s *CNQuotaLifecycleService) sweepF3RecoveryAccount(ctx context.Context, ac
 	slog.Info(eventCNQuota403RecoveryProbeStarted,
 		"account_id", account.ID, "generation", rec.Generation, "until", rec.Until)
 
-	res := s.runHTTP403RecoveryProbe(ctx, account)
+	modelResults := s.probeAllF3Models(ctx, account)
+	if len(modelResults) == 0 {
+		// 候选为空：保持原 runHTTP403RecoveryProbe + dispatchF3ProbeResult 路径逐字节不变。
+		// 空输入不能当「全部模型失败」，避免误解冻/误限流。
+		slog.Warn("cn_quota_403_recovery_probe_no_model_candidates",
+			"account_id", account.ID, "generation", rec.Generation,
+			"reason", "probeModelUpstreams empty; legacy single-model probe path preserved")
 
-	// 受控快速重探（瞬时传输错误/5xx）：秒级退避、上限 f3FastRetryMax 次。
-	if res.Class == f3ProbeTransient {
-		exhausted := true
-		for i := 0; i < f3FastRetryMax; i++ {
-			if ctx.Err() != nil {
-				return ctx.Err()
+		res := s.runHTTP403RecoveryProbe(ctx, account)
+
+		// 受控快速重探（瞬时传输错误/5xx）：秒级退避、上限 f3FastRetryMax 次。
+		if res.Class == f3ProbeTransient {
+			exhausted := true
+			for i := 0; i < f3FastRetryMax; i++ {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				time.Sleep(f3FastRetryBackoff)
+				res = s.runHTTP403RecoveryProbe(ctx, account)
+				if res.Class != f3ProbeTransient {
+					exhausted = false
+					break
+				}
 			}
-			time.Sleep(f3FastRetryBackoff)
-			res = s.runHTTP403RecoveryProbe(ctx, account)
-			if res.Class != f3ProbeTransient {
-				exhausted = false
-				break
+			if exhausted {
+				// 只观测：绝不记录 res.Err 原文——Gemini 探针把 API key 放在 URL 查询参数里，
+				// 传输错误可能带完整 URL。status=0 表示传输层失败，status>=500 表示上游 5xx，
+				// 两者已足够区分瞬时类别，且不泄漏凭据。
+				slog.Info("cn_quota_403_recovery_probe_transient_reason",
+					"account_id", account.ID, "generation", rec.Generation,
+					"attempts", 3, "transport_error", res.Err != nil, "status", res.Status)
+				// 达上限：保留 F3 记录（until 不变 = 权威恢复时间仍有效），转既有 sweep 周期
+				// 继续探测（非终止）。下轮 sweep 仍会把本账号纳入候选。
+				slog.Info(eventCNQuota403RecoveryFastRetryExhausted,
+					"account_id", account.ID, "generation", rec.Generation, "until", rec.Until)
+				slog.Info(eventCNQuota403RecoveryProbeResult,
+					"account_id", account.ID, "generation", rec.Generation, "until", rec.Until,
+					"response_class", f3EventResponseClassFastRetryExhausted, "result", "kept_for_sweep")
+				return nil
 			}
 		}
-		if exhausted {
-			// 只观测：绝不记录 res.Err 原文——Gemini 探针把 API key 放在 URL 查询参数里，
-			// 传输错误可能带完整 URL。status=0 表示传输层失败，status>=500 表示上游 5xx，
-			// 两者已足够区分瞬时类别，且不泄漏凭据。
-			slog.Info("cn_quota_403_recovery_probe_transient_reason",
-				"account_id", account.ID, "generation", rec.Generation,
-				"attempts", 3, "transport_error", res.Err != nil, "status", res.Status)
-			// 达上限：保留 F3 记录（until 不变 = 权威恢复时间仍有效），转既有 sweep 周期
-			// 继续探测（非终止）。下轮 sweep 仍会把本账号纳入候选。
-			slog.Info(eventCNQuota403RecoveryFastRetryExhausted,
-				"account_id", account.ID, "generation", rec.Generation, "until", rec.Until)
-			slog.Info(eventCNQuota403RecoveryProbeResult,
-				"account_id", account.ID, "generation", rec.Generation, "until", rec.Until,
-				"response_class", f3EventResponseClassFastRetryExhausted, "result", "kept_for_sweep")
-			return nil
-		}
+
+		s.dispatchF3ProbeResult(ctx, account, rec, res, now)
+		return nil
 	}
 
-	s.dispatchF3ProbeResult(ctx, account, rec, res, now)
+	// 候选非空：逐模型探测已完成，进入新的多模型分派（不再调用 runHTTP403RecoveryProbe）。
+	s.dispatchF3MultiModelResults(ctx, account, rec, modelResults, now)
 	return nil
 }
 
