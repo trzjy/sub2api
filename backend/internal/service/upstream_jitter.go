@@ -46,6 +46,11 @@ func IsUpstreamJitterError(fe *UpstreamFailoverError) bool {
 	if fe.Reason == GatewayFailureReason("cursor_unsupported_model_parameters") {
 		return false
 	}
+	// 模型不可用是模型级故障（换号由 NextAccountRetry 承接），不是账号/上游抖动；
+	// 不得进入抖动守门写 5 分钟停调或整池排除兄弟账号。
+	if fe.Reason == GatewayFailureReason("cursor_model_unavailable") {
+		return false
+	}
 	if IsCursorQuotaExhaustedReason(fe.Reason) {
 		return false
 	}
@@ -107,6 +112,42 @@ func newUpstreamJitterGuard(repo UpstreamJitterRepo, groupID int64) *UpstreamJit
 	}
 }
 
+// jitterStopAndProbeInput 计算模型级停调 scope 与探测输入：有 ctx 渠道映射时两者
+// 都取渠道映射名；否则 scope 取账号映射结果，probe input 保留原始选号输入。
+func jitterStopAndProbeInput(ctx context.Context, acc *Account, modelScope string) (stopScope, probeInput string) {
+	selectionModel := strings.TrimSpace(modelScope)
+	alias := strings.TrimSpace(ChannelMappedModelFromContext(ctx))
+	if alias != "" {
+		return alias, alias
+	}
+	return strings.TrimSpace(acc.GetMappedModel(selectionModel)), selectionModel
+}
+
+// writeJitterStop 写一条模型级停调条目，成功返回 true。
+func writeJitterStop(ctx context.Context, repo UpstreamJitterRepo, acc *Account, stopScope, probeInput string) bool {
+	if err := repo.SetModelRateLimitWithExtra(ctx, acc.ID, stopScope, time.Now().Add(upstreamJitterEntryObservationWindow), UpstreamJitterModelRateLimitReason, map[string]any{UpstreamJitterProbeInputKey: probeInput}); err != nil {
+		logger.L().Warn("upstream_jitter_stop_write_failed",
+			zap.Int64("account_id", acc.ID),
+			zap.String("model_scope", stopScope),
+			zap.Error(err),
+		)
+		return false
+	}
+	return true
+}
+
+// logJitterStop 记录一次抖动停调。
+func logJitterStop(acc *Account, stopScope, probeInput, upstreamKey string, fe *UpstreamFailoverError) {
+	logger.L().Warn("upstream_jitter_stop",
+		zap.Int64("account_id", acc.ID),
+		zap.String("upstream_key", upstreamKey),
+		zap.String("model_scope", stopScope),
+		zap.String("probe_input", probeInput),
+		zap.Int("upstream_status", fe.StatusCode),
+		zap.String("reason", string(fe.Reason)),
+	)
+}
+
 // Observe 记录一次抖动失败：先写模型级停调，再按 (上游, scope) 计数；
 // 达到阈值时返回应排除的兄弟账号 ID（只返回一次）。
 //
@@ -129,6 +170,21 @@ func (g *UpstreamJitterGuard) Observe(ctx context.Context, accountID int64, mode
 	}
 	if !CanProbeModelScope(acc) {
 		return false, nil
+	}
+
+	// ShareAI（cursor oauth 会话式账号）按单账号独立判定：仍写「账号 × 模型」停调，
+	// 保留既有探针恢复链路；但不归并兄弟账号、不参与 upstream 阈值计数、不返回排除集。
+	// 共用 upstream_key 只代表同一上游通道，不等于同一故障域，健康兄弟号不得连坐。
+	if acc.IsCursorConnectSessionAccount() {
+		stopScope, probeInput := jitterStopAndProbeInput(ctx, acc, modelScope)
+		if stopScope == "" {
+			return false, nil
+		}
+		if !writeJitterStop(ctx, g.repo, acc, stopScope, probeInput) {
+			return false, nil
+		}
+		logJitterStop(acc, stopScope, probeInput, "cursor:shareai", fe)
+		return true, nil
 	}
 
 	var upstreamKey string
@@ -165,28 +221,30 @@ func (g *UpstreamJitterGuard) Observe(ctx context.Context, accountID int64, mode
 			return false, nil
 		}
 		siblings = siblingAccountIDsByHost(accounts, host)
+		// ShareAI（cursor oauth 会话式账号）按单账号独立判定，不参与通用 5xx 抖动的
+		// 整池连坐。它与其它平台账号解析到同一 host 时，siblingAccountIDsByHost 会把
+		// 它一并选进 siblings；此处必须过滤掉，否则健康 ShareAI 的 ID 会被写进
+		// excludeIDs 并被下一轮选号消费。复用已取回的 accounts 建索引，不重复查 repo。
+		accountByID := make(map[int64]*Account, len(accounts))
+		for i := range accounts {
+			accountByID[accounts[i].ID] = &accounts[i]
+		}
+		filtered := make([]int64, 0, len(siblings))
+		for _, id := range siblings {
+			if sibling := accountByID[id]; sibling != nil && sibling.IsCursorConnectSessionAccount() {
+				continue
+			}
+			filtered = append(filtered, id)
+		}
+		siblings = filtered
 		upstreamKey = "host:" + strings.ToLower(strings.TrimSpace(host))
 	}
 
-	selectionModel := strings.TrimSpace(modelScope)
-	alias := strings.TrimSpace(ChannelMappedModelFromContext(ctx))
-	var stopScope, probeInput string
-	if alias != "" {
-		stopScope = alias
-		probeInput = alias
-	} else {
-		stopScope = strings.TrimSpace(acc.GetMappedModel(selectionModel))
-		probeInput = selectionModel
-	}
+	stopScope, probeInput := jitterStopAndProbeInput(ctx, acc, modelScope)
 	if stopScope == "" {
 		return false, nil
 	}
-	if err := g.repo.SetModelRateLimitWithExtra(ctx, acc.ID, stopScope, time.Now().Add(upstreamJitterEntryObservationWindow), UpstreamJitterModelRateLimitReason, map[string]any{UpstreamJitterProbeInputKey: probeInput}); err != nil {
-		logger.L().Warn("upstream_jitter_stop_write_failed",
-			zap.Int64("account_id", acc.ID),
-			zap.String("model_scope", stopScope),
-			zap.Error(err),
-		)
+	if !writeJitterStop(ctx, g.repo, acc, stopScope, probeInput) {
 		return false, nil
 	}
 
@@ -195,14 +253,7 @@ func (g *UpstreamJitterGuard) Observe(ctx context.Context, accountID int64, mode
 		g.failedByUpstream[key] = make(map[int64]struct{})
 	}
 	g.failedByUpstream[key][acc.ID] = struct{}{}
-	logger.L().Warn("upstream_jitter_stop",
-		zap.Int64("account_id", acc.ID),
-		zap.String("upstream_key", upstreamKey),
-		zap.String("model_scope", stopScope),
-		zap.String("probe_input", probeInput),
-		zap.Int("upstream_status", fe.StatusCode),
-		zap.String("reason", string(fe.Reason)),
-	)
+	logJitterStop(acc, stopScope, probeInput, upstreamKey, fe)
 
 	if len(g.failedByUpstream[key]) >= CursorUpstreamFlapThreshold && !g.skipped[key] {
 		g.skipped[key] = true

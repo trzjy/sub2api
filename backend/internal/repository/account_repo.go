@@ -2417,6 +2417,10 @@ func (r *accountRepository) ListSchedulableCapacityByGroupIDs(ctx context.Contex
 // SiblingAccountIDsByCursorUpstreamKey 返回同分组内与给定激活码同一上游
 // （quota_keys.upstream_key）的账号 ID（含入参账号所属激活码名下的账号）。
 // 上游按模型整体抖动时用它一次性摘掉整片同源账号；查询失败由调用方按「不排除」处理。
+//
+// 反向隔离：ShareAI（cursor 平台 oauth 型会话账号，即 platform=cursor 且 type!=apikey）
+// 有独立故障判定，不得作为通用整池排除的兄弟候选；非 cursor 平台与 cursor apikey
+// 账号（kn-cy 等反代号）的既有行为不变。
 func (r *accountRepository) SiblingAccountIDsByCursorUpstreamKey(ctx context.Context, groupID, quotaKeyID int64) ([]int64, error) {
 	if r == nil || r.sql == nil {
 		return nil, fmt.Errorf("account repository SQL executor is not configured")
@@ -2430,6 +2434,7 @@ func (r *accountRepository) SiblingAccountIDsByCursorUpstreamKey(ctx context.Con
 		JOIN account_groups ag ON ag.account_id = a.id AND ag.group_id = $1
 		JOIN quota_keys qk ON qk.id = a.quota_key_id AND qk.deleted_at IS NULL
 		WHERE a.deleted_at IS NULL
+		  AND NOT (a.platform = 'cursor' AND a.type <> 'apikey')
 		  AND qk.upstream_key = (
 			SELECT upstream_key FROM quota_keys WHERE id = $2 AND deleted_at IS NULL
 		  )

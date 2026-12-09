@@ -79,7 +79,14 @@ func (s *upstreamJitterRepoStub) SiblingAccountIDsByCursorUpstreamKey(_ context.
 }
 
 func jitterCursorAccount(id, quotaKeyID int64) *Account {
-	return &Account{ID: id, Platform: PlatformCursor, QuotaKeyID: &quotaKeyID}
+	return &Account{ID: id, Platform: PlatformCursor, Type: AccountTypeAPIKey, QuotaKeyID: &quotaKeyID}
+}
+
+// jitterShareAIAccount 造一个 ShareAI 号池账号（cursor oauth 会话式）。
+func jitterShareAIAccount(id, quotaKeyID int64) *Account {
+	acc := jitterCursorAccount(id, quotaKeyID)
+	acc.Type = AccountTypeOAuth
+	return acc
 }
 
 func jitterOpenAIAccount(id int64, baseURL string) *Account {
@@ -108,6 +115,7 @@ func TestUpstreamJitterIsUpstreamJitterError(t *testing.T) {
 		{"cursor quota exhausted", &UpstreamFailoverError{StatusCode: 500, Reason: CursorQuotaExhaustedReason}, false},
 		{"cursor key rejected", &UpstreamFailoverError{StatusCode: 500, Reason: cursorKeyRejectedReason}, false},
 		{"cursor unsupported model parameters", &UpstreamFailoverError{StatusCode: 502, Reason: GatewayFailureReason("cursor_unsupported_model_parameters"), NextAccountAction: NextAccountRetry}, false},
+		{"cursor model unavailable", &UpstreamFailoverError{StatusCode: 503, Reason: GatewayFailureReason("cursor_model_unavailable"), Scope: GatewayFailureScopeAccount, NextAccountAction: NextAccountRetry}, false},
 		{"404 model not found", &UpstreamFailoverError{StatusCode: 500, Reason: upstreamModelNotFoundReason}, false},
 		{"tokenharbor free tier", &UpstreamFailoverError{StatusCode: 500, Reason: tokenHarborFreeTierReasonPrefix + "_exhausted"}, false},
 		{"exclude upstream host", &UpstreamFailoverError{StatusCode: 500, ExcludeUpstreamHost: "review.example.com"}, false},
@@ -219,6 +227,64 @@ func TestUpstreamJitterObserveCursorAdmission(t *testing.T) {
 	require.Equal(t, 1, stub.siblingCalls, "兄弟账号查询应命中缓存")
 }
 
+func TestUpstreamJitterObserveShareAIIndependent(t *testing.T) {
+	const quotaKeyID int64 = 200
+	const groupID int64 = 21
+	const scope = "claude-sonnet-4"
+
+	accounts := map[int64]*Account{
+		1: jitterShareAIAccount(1, quotaKeyID),
+		2: jitterShareAIAccount(2, quotaKeyID),
+		3: jitterShareAIAccount(3, quotaKeyID),
+	}
+	for id, acc := range accounts {
+		require.True(t, acc.IsCursorConnectSessionAccount(), "账号 %d 应为 ShareAI 会话账号", id)
+	}
+	stub := &upstreamJitterRepoStub{
+		accounts:     accounts,
+		siblingsByQK: map[int64][]int64{quotaKeyID: {1, 2, 3, 4}},
+	}
+	g := newUpstreamJitterGuard(stub, groupID)
+	fe := &UpstreamFailoverError{StatusCode: 503, Reason: GatewayFailureReason("upstream_error"), NextAccountAction: NextAccountRetry}
+
+	// 三个 ShareAI 账号连续失败：各自写单账号停调并准入，但不查兄弟、不连坐健康号。
+	for _, id := range []int64{1, 2, 3} {
+		admitted, excludeIDs := g.Observe(context.Background(), id, scope, fe)
+		require.True(t, admitted, "ShareAI 抖动仍须写单账号停调并准入")
+		require.Empty(t, excludeIDs, "ShareAI 不得排除兄弟账号")
+	}
+	require.Len(t, stub.setCalls, 3, "每个失败账号各写一条停调")
+	require.Zero(t, stub.siblingCalls, "ShareAI 不得查询兄弟账号")
+	for i, call := range stub.setCalls {
+		require.Equal(t, int64(i+1), call.accountID)
+		require.Equal(t, scope, call.scope)
+		require.Equal(t, []string{UpstreamJitterModelRateLimitReason}, call.reason)
+		require.Equal(t, scope, call.extra[UpstreamJitterProbeInputKey])
+	}
+}
+
+func TestUpstreamJitterObserveCursorModelUnavailableNotJitter(t *testing.T) {
+	stub := &upstreamJitterRepoStub{
+		accounts:     map[int64]*Account{1: jitterShareAIAccount(1, 100)},
+		siblingsByQK: map[int64][]int64{100: {1, 2, 3}},
+	}
+	g := newUpstreamJitterGuard(stub, 7)
+	fe := &UpstreamFailoverError{
+		StatusCode:        503,
+		Reason:            GatewayFailureReason("cursor_model_unavailable"),
+		Scope:             GatewayFailureScopeAccount,
+		NextAccountAction: NextAccountRetry,
+	}
+
+	require.False(t, IsUpstreamJitterError(fe), "模型不可用不是上游抖动")
+	admitted, excludeIDs := g.Observe(context.Background(), 1, "model-a", fe)
+	require.False(t, admitted)
+	require.Nil(t, excludeIDs)
+	require.Empty(t, stub.setCalls, "模型不可用不得写停调")
+	require.Zero(t, stub.siblingCalls, "模型不可用不得查兄弟账号")
+	require.Zero(t, stub.getCalls, "模型不可用应在判定阶段即被拒，不得取账号")
+}
+
 func TestUpstreamJitterObserveStopWriteFailure(t *testing.T) {
 	const quotaKeyID int64 = 77
 	stub := &upstreamJitterRepoStub{
@@ -268,6 +334,48 @@ func TestUpstreamJitterObserveNonCursorHost(t *testing.T) {
 	require.Greater(t, stub.listCalls, 0)
 	require.Zero(t, stub.siblingCalls, "非 cursor 平台不应查询 quota key 兄弟")
 	require.Len(t, stub.setCalls, 3)
+}
+
+func TestUpstreamJitterObserveMixedHostWithShareAI(t *testing.T) {
+	// 混合组：同 host 下有 3 个非 Cursor 账号连续 5xx 达阈值，另有 1 个健康的
+	// ShareAI（cursor oauth 会话式）账号也解析到同一 host。host 分支必须过滤掉
+	// ShareAI——它按单账号独立判定，不得被通用 5xx 抖动的整池连坐写进 excludeIDs；
+	// 健康非 Cursor 兄弟仍按原规则被排除。
+	const baseURL = "https://shared.example.com/v1"
+	const shareAIID int64 = 99
+
+	shareAI := jitterShareAIAccount(shareAIID, 300)
+	shareAI.Credentials = map[string]any{"base_url": baseURL}
+	require.True(t, shareAI.IsCursorConnectSessionAccount(), "99 号应为 ShareAI 会话账号")
+
+	accountByID := map[int64]*Account{
+		1:         jitterOpenAIAccount(1, baseURL),
+		2:         jitterOpenAIAccount(2, baseURL),
+		3:         jitterOpenAIAccount(3, baseURL),
+		4:         jitterOpenAIAccount(4, baseURL),
+		shareAIID: shareAI,
+	}
+	stub := &upstreamJitterRepoStub{accounts: accountByID}
+	for id := int64(1); id <= 4; id++ {
+		stub.groupAccounts = append(stub.groupAccounts, *accountByID[id])
+	}
+	stub.groupAccounts = append(stub.groupAccounts, *shareAI)
+	g := newUpstreamJitterGuard(stub, 31)
+	fe := &UpstreamFailoverError{StatusCode: 503}
+
+	for _, id := range []int64{1, 2} {
+		admitted, excludeIDs := g.Observe(context.Background(), id, "model-d", fe)
+		require.True(t, admitted)
+		require.Empty(t, excludeIDs)
+	}
+	admitted, excludeIDs := g.Observe(context.Background(), 3, "model-d", fe)
+	require.True(t, admitted)
+	require.Equal(t, []int64{4}, excludeIDs, "第三个非 Cursor 账号触发阈值：排除同 host 健康非 Cursor 兄弟 4")
+	require.NotContains(t, excludeIDs, shareAIID, "健康 ShareAI 不得被通用 5xx 抖动连坐")
+
+	require.Greater(t, stub.listCalls, 0)
+	require.Zero(t, stub.siblingCalls, "非 cursor 平台不应查询 quota key 兄弟")
+	require.Len(t, stub.setCalls, 3, "只有三个失败的非 Cursor 账号写停调")
 }
 
 func TestUpstreamJitterMinAccountID(t *testing.T) {
