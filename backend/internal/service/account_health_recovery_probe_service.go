@@ -1515,6 +1515,13 @@ func (p *AccountHealthRecoveryProbeService) probeUpstreamDataPlaneWithProtocolFo
 		req.Header.Set(k, v)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	// 恢复探针补 Codex 身份头：OpenAI 平台 apikey 账号的上游前置 Cloudflare 会按
+	// 浏览器签名拒绝无身份头的裸探测请求（403 error 1010 browser_signature_banned），
+	// 对齐能力探测 applyOpenAICodexProbeHeaders，避免 probe_due_at 永不清空。
+	if acc.Type == AccountTypeAPIKey && acc.Platform == PlatformOpenAI &&
+		!acc.RoutesProtocolByInbound() && family == "openai" {
+		applyOpenAICodexProbeHeaders(req.Header)
+	}
 	// 账号级 header 覆写：与真实转发最终头同源
 	acc.ApplyHeaderOverrides(req.Header)
 	// 伪装账号（OpenCode Go 端点）必需会话头。探测无入站 gin.Context，

@@ -20,7 +20,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -258,4 +260,109 @@ func (f *failingProbeUpstream) Do(*http.Request, string, int64, int) (*http.Resp
 
 func (f *failingProbeUpstream) DoWithTLS(*http.Request, string, int64, int, *tlsfingerprint.Profile) (*http.Response, error) {
 	return nil, f.err
+}
+
+// --- 恢复探针补 Codex 身份头：OpenAI apikey 命中，其它平台不误伤，账号覆写优先 ---
+//
+// 回归目标：恢复探针裸探测请求被上游前置 Cloudflare 以 403 error 1010
+// （browser_signature_banned）拒绝，导致 probe_due_at 永不清空、账号卡"临时不可调度"。
+// 修复只对 OpenAI 平台 apikey 账号补能力探测同款身份头；CN provider / grok / cursor
+// 必须逐字不带，账号显式 header override 必须最终生效。
+
+// codexIdentityCaptureUpstream 捕获发出的探测请求头，并返回同时满足 chat/responses
+// 判定器的 2xx 响应体，让 probeUpstreamDataPlaneWithProtocolForModelDetailed 走完整条发送路径。
+type codexIdentityCaptureUpstream struct {
+	header http.Header
+}
+
+func (u *codexIdentityCaptureUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	return u.DoWithTLS(req, "", 0, 0, nil)
+}
+
+func (u *codexIdentityCaptureUpstream) DoWithTLS(req *http.Request, _ string, _ int64, _ int, _ *tlsfingerprint.Profile) (*http.Response, error) {
+	u.header = req.Header.Clone()
+	const body = `{"id":"resp-1","object":"response","status":"completed","choices":[{"index":0,"message":{"content":"hi"}}]}`
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    req,
+	}, nil
+}
+
+// apikeyProbeAccount 构造带上游模型映射的 apikey 账号（探针模型由调用方显式传入，
+// model_mapping 仅保证账号具备可探模型，避免走 probeModelForAccount 的平台分支）。
+func apikeyProbeAccount(id int64, platform, baseURL string) *Account {
+	return &Account{
+		ID:       id,
+		Platform: platform,
+		Type:     AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"api_key":       "sk-probe-test",
+			"base_url":      baseURL,
+			"model_mapping": map[string]any{"client-model": "upstream-model"},
+		},
+	}
+}
+
+// runCodexIdentityProbe 走真实探测发送路径，返回捕获到的请求头。
+func runCodexIdentityProbe(t *testing.T, acc *Account) http.Header {
+	t.Helper()
+	up := &codexIdentityCaptureUpstream{}
+	p := &AccountHealthRecoveryProbeService{
+		cfg:          &config.Config{},
+		httpUpstream: up,
+	}
+	_, _, err := p.probeUpstreamDataPlaneWithProtocolForModelDetailed(context.Background(), acc, "upstream-model", false)
+	require.NoError(t, err, "探测构造/发送不应报错")
+	require.NotNil(t, up.header, "探测必须向上游发出请求")
+	return up.header
+}
+
+func requireCodexIdentityHeadersAbsent(t *testing.T, h http.Header) {
+	t.Helper()
+	require.Empty(t, h.Get("User-Agent"), "CN/grok/cursor 不得被补 Codex UA")
+	require.Empty(t, h.Get("Originator"), "CN/grok/cursor 不得被补 originator")
+	require.Empty(t, h.Get("Version"), "CN/grok/cursor 不得被补 version")
+	require.Empty(t, h.Get("OpenAI-Beta"), "CN/grok/cursor 不得被补 OpenAI-Beta")
+	require.Empty(t, h.Get("X-Codex-Window-ID"), "CN/grok/cursor 不得被补 X-Codex-Window-ID")
+}
+
+func TestRecoveryProbeCodexIdentity(t *testing.T) {
+	// 1) OpenAI 平台 apikey：必须带全套 Codex 身份头。
+	t.Run("openai apikey 带头", func(t *testing.T) {
+		h := runCodexIdentityProbe(t, apikeyProbeAccount(41, PlatformOpenAI, "https://api.openai.com"))
+		require.NotEmpty(t, h.Get("User-Agent"))
+		require.NotEmpty(t, h.Get("Originator"))
+		require.NotEmpty(t, h.Get("Version"))
+		require.Contains(t, h.Get("OpenAI-Beta"), "responses")
+		require.NotEmpty(t, h.Get("X-Codex-Window-ID"))
+	})
+
+	// 2) CN provider 形态（kimi / deepseek，RoutesProtocolByInbound()=true）：不误伤。
+	t.Run("CN provider 不带头", func(t *testing.T) {
+		for _, platform := range []string{PlatformKimi, PlatformDeepseek} {
+			acc := apikeyProbeAccount(42, platform, "https://example.com")
+			require.True(t, acc.RoutesProtocolByInbound(), "前提：%s 应按入站协议分流", platform)
+			require.Equal(t, "openai", probeProtocolFamily(acc), "前提：family 为 openai，确保负向断言真正验证平台闸门")
+			requireCodexIdentityHeadersAbsent(t, runCodexIdentityProbe(t, acc))
+		}
+	})
+
+	// 3) grok / cursor 平台：不误伤。
+	t.Run("grok/cursor 不带头", func(t *testing.T) {
+		for _, platform := range []string{PlatformGrok, PlatformCursor} {
+			acc := apikeyProbeAccount(43, platform, "https://example.com")
+			require.Equal(t, "openai", probeProtocolFamily(acc), "前提：family 为 openai，确保负向断言真正验证平台闸门")
+			requireCodexIdentityHeadersAbsent(t, runCodexIdentityProbe(t, acc))
+		}
+	})
+
+	// 4) 账号显式 header override 自定义 UA：补头在 ApplyHeaderOverrides 之前，必须被覆盖。
+	t.Run("账号自定义 UA 覆写优先", func(t *testing.T) {
+		acc := apikeyProbeAccount(44, PlatformOpenAI, "https://api.openai.com")
+		acc.Credentials[credKeyHeaderOverrideEnabled] = true
+		acc.Credentials[credKeyHeaderOverrides] = map[string]any{"user-agent": "my-custom-ua/1.0"}
+		require.Equal(t, "my-custom-ua/1.0", runCodexIdentityProbe(t, acc).Get("User-Agent"))
+	})
 }
