@@ -339,9 +339,9 @@ func TestRecoveryProbeCodexIdentity(t *testing.T) {
 		require.NotEmpty(t, h.Get("X-Codex-Window-ID"))
 	})
 
-	// 2) CN provider 形态（kimi / deepseek，RoutesProtocolByInbound()=true）：不误伤。
+	// 2) CN provider 形态（kimi / deepseek / zhipu，RoutesProtocolByInbound()=true）：不误伤。
 	t.Run("CN provider 不带头", func(t *testing.T) {
-		for _, platform := range []string{PlatformKimi, PlatformDeepseek} {
+		for _, platform := range []string{PlatformKimi, PlatformDeepseek, PlatformZhipu} {
 			acc := apikeyProbeAccount(42, platform, "https://example.com")
 			require.True(t, acc.RoutesProtocolByInbound(), "前提：%s 应按入站协议分流", platform)
 			require.Equal(t, "openai", probeProtocolFamily(acc), "前提：family 为 openai，确保负向断言真正验证平台闸门")
