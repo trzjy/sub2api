@@ -21,7 +21,7 @@ import (
 // service/xianguanjia/supply_config.go 提供内存占位（集成点见证据 d6e.md）。
 
 // xianguanjiaSupplyDefaultGateway 是货源网关默认基址（前端只读展示）。
-const xianguanjiaSupplyDefaultGateway = "https://corealgos.com"
+const xianguanjiaSupplyDefaultGateway = "https://corealgos.top"
 
 // XianguanjiaSupplyHandler admin 货源模式配置处理器。
 // XianguanjiaSupplyConfigStore 是货源配置读写的窄接口（D6a 的 *SupplyConfigStore 实现）。

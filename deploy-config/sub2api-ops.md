@@ -2,7 +2,7 @@
 
 > **本文件是 Sub2API 唯一运维部署文档**（SSOT）。其他历史部署文档（如 `docs/DEPLOY.md`）已废弃删除，内容已并入本文。
 >
-> 本文档描述生产服务器（`yiyutu-server`，域名 `corealgos.com`）当前 Sub2API 部署的完整运维流程。
+> 本文档描述生产服务器（`yiyutu-server`，域名 `corealgos.top`）当前 Sub2API 部署的完整运维流程。
 > 项目上游：https://github.com/Wei-Shaw/sub2api （LGPL-3.0）
 
 ---
@@ -31,7 +31,7 @@
 | 登录用户 | `root` |
 | SSH 密钥 | `~/.ssh/yiyutu_root_ed25519`（权限 600） |
 | SSH 配置 | `~/.ssh/config`（本机 `zjy` 用户已配置 `Host yiyutu-server` 别名） |
-| 域名 | `corealgos.com` / `www.corealgos.com`（HTTPS 443） |
+| 域名 | `corealgos.top` / `www.corealgos.top`（HTTPS 443） |
 | 部署目录 | `/opt/sub2api` |
 | 反向代理 | Nginx → `127.0.0.1:3300` |
 | 应用服务 | 服务器本地构建镜像 `sub2api:<commit>-w`（compose 经 `.env` 的 `SUB2API_IMAGE_TAG` 引用），容器名 `sub2api` |
@@ -45,7 +45,7 @@
 浏览器 / API 客户端
         │  HTTPS 443
         ▼
-      Nginx  (corealgos.com)  ── 反向代理 ──►  127.0.0.1:3300
+      Nginx  (corealgos.top)  ── 反向代理 ──►  127.0.0.1:3300
                                                     │
                                               sub2api (容器内 :8080)
                                              /      |      \
@@ -170,13 +170,13 @@ scp yiyutu-server:/tmp/backup.tar.gz ./
   ```powershell
   icacls yiyutu_root_ed25519 /inheritance:r /grant:r "trzjy:R"
   ```
-- **⚠️ 代理白名单（关键坑）**：本机 Clash 等代理软件会劫持发往服务器的流量，导致 SSH 握手在 `kex_exchange_identification` 阶段被远端秒关（`Connection closed by remote host`）、HTTPS 访问 `corealgos.com` 也异常。**必须将服务器加入代理直连白名单**：
+- **⚠️ 代理白名单（关键坑）**：本机 Clash 等代理软件会劫持发往服务器的流量，导致 SSH 握手在 `kex_exchange_identification` 阶段被远端秒关（`Connection closed by remote host`）、HTTPS 访问 `corealgos.top` 也异常。**必须将服务器加入代理直连白名单**：
   - Clash Verge：在**当前激活 profile 的「Rules 增强」**（`prepend` 段，最高优先级）加入：
     ```yaml
     prepend:
       - IP-CIDR,43.250.173.110/32,DIRECT
       - IP-CIDR,43.250.173.198/32,DIRECT
-      - DOMAIN-SUFFIX,corealgos.com,DIRECT
+      - DOMAIN-SUFFIX,corealgos.top,DIRECT
     ```
   - **两条 IP-CIDR 都必须保留**：`.110` 是本站服务器（SSH 入口），`.198` 是同网段另一台服务器（承载 `cnca.one`，属另一部署项目；此条继承自历史 profile，切 profile 时容易漏带）。域名规则只覆盖 HTTPS 域名访问，直连 IP 的流量（SSH、IP 直连 API）必须靠 IP-CIDR 规则。
   - **2026-09-21 实测坑**：域名 DIRECT 规则生效时仍可能出现 502 —— `corealgos.com` 挂在 Cloudflare 后面，DIRECT 拨号的目标是 CF 边缘 IP；本机运营商到 CF 网段抖动时 IPv4/IPv6 全部 `i/o timeout`，mihomo 匹配到 DIRECT 也拨不通，代理层向上层返回 502。这**不是规则问题**，是本机→Cloudflare 链路问题；验证方法：看 mihomo core 日志里 `dial DIRECT (match DomainSuffix/corealgos.com) ... error: i/o timeout` 字样，或指定 CF IP 直拨 `curl --resolve corealgos.com:443:104.21.33.161 https://corealgos.com/`。
@@ -186,7 +186,7 @@ scp yiyutu-server:/tmp/backup.tar.gz ./
       -H 'Content-Type: application/json' -d '{"path": "'"$HOME"'/.config/mihomo-party/work/config.yaml"}' -w '%{http_code}\n'
     ```
   - 改完需**重新应用该 profile / 重启 Clash** 让 `clash-verge.yaml` 重新生成并热重载，否则规则不生效。
-  - 验证：`ssh yiyutu-server "echo SSH_OK"` 能回显即说明白名单生效；`curl -s https://corealgos.com/` 返回正常页面即域名直连生效。
+  - 验证：`ssh yiyutu-server "echo SSH_OK"` 能回显即说明白名单生效；`curl -s https://corealgos.top/` 返回正常页面即域名直连生效。
 - 双系统共用同一把密钥，改了一侧另一侧为同步副本；不要在两侧各自生成不同密钥，否则一侧失效。
 
 ```bash
@@ -205,8 +205,8 @@ curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:3300/health
 docker inspect --format '{{.State.Health.Status}}' sub2api
 
 # 公网检查
-curl -s https://corealgos.com/
-curl -sI https://corealgos.com/api/v1/auth/me  # 返回 401 属正常（未带 token）
+curl -s https://corealgos.top/
+curl -sI https://corealgos.top/api/v1/auth/me  # 返回 401 属正常（未带 token）
 
 # 数据库直查
 docker exec -it sub2api-postgres psql -U sub2api -d sub2api
@@ -301,7 +301,7 @@ sleep 18
 docker inspect sub2api --format "{{.Image}}" | cut -c1-20          # 应为新构建产物 ID
 docker compose -f deploy-config/compose.yml --env-file /opt/sub2api/.env ps   # Up (healthy)
 curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:3300/health         # 200
-curl -s -o /dev/null -w "%{http_code}\n" https://corealgos.com/               # 200
+curl -s -o /dev/null -w "%{http_code}\n" https://corealgos.top/               # 200
 docker logs --tail=50 sub2api 2>&1 | grep -iE "panic|fatal" || echo NO_FATAL
 
 # 6. post-deploy 清理钩子（健康检查通过后立即执行）
@@ -366,12 +366,12 @@ while read id; do aws s3 rm "s3://<图片桶>/announcements/$id/" --recursive; d
 **拓扑**：
 
 - 应用内网：sub2api 容器 → `http://minio:9000`（force_path_style，region us-east-1）
-- 公开下载：`https://corealgos.com/s3/<key>` → nginx（`/etc/nginx/sites-available/duizhang`
+- 公开下载：`https://corealgos.top/s3/<key>` → nginx（`/etc/nginx/sites-available/duizhang`
   的 `location ^~ /s3/`）→ `127.0.0.1:9001` 的 `sub2api-media` 桶；桶匿名只读策略**仅限**
   `announcements/` 前缀（`mc anonymous set download local/sub2api-media/announcements`）
 - 后台配置：管理后台 → 备份与数据管理 → 对象存储，`image_storage_config` 设置项
   （enabled=true, endpoint=http://minio:9000, bucket=sub2api-media,
-  public_base_url=https://corealgos.com/s3, force_path_style=true）
+  public_base_url=https://corealgos.top/s3, force_path_style=true）
 
 **运维要点**：
 
@@ -481,7 +481,7 @@ docker exec sub2api-redis redis-cli ping   # PONG
 
 ```bash
 nginx -t
-echo | openssl s_client -servername corealgos.com -connect corealgos.com:443 2>/dev/null | openssl x509 -noout -dates
+echo | openssl s_client -servername corealgos.top -connect corealgos.top:443 2>/dev/null | openssl x509 -noout -dates
 systemctl reload nginx
 ```
 
@@ -676,6 +676,8 @@ sleep 15 && curl -s http://127.0.0.1:3300/health && docker compose -f deploy-con
 ## 10. SMTP 自动发信配置
 
 应用使用 **腾讯企业邮箱（企业微信集成版）** 发送注册验证、密码重置等系统邮件。发信域为 `corealgos.com`（在 Cloudflare 托管 DNS）。SMTP 密码为腾讯企业邮箱「客户端专用密码」，存于数据库 `settings.smtp_password`，**不写入仓库或本文档**。
+
+> 注：2026-12-27 主域名切换为 `corealgos.top` 后，发信邮箱仍暂用 `admin@corealgos.com`（腾讯企业邮箱未迁移），本节参数与下方 DNS 记录保持不变，直到邮箱域名另行迁移。
 
 ### 10.1 SMTP 参数（生产当前值）
 

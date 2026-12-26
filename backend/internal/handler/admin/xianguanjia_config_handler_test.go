@@ -188,7 +188,7 @@ func TestXgjConfigGetMasksSecret(t *testing.T) {
 func TestXgjConfigPutEncryptsAndPersists(t *testing.T) {
 	store := &fakeXgjConfigStore{}
 	h := newXgjTestHandler(store, &fakeXgjProbe{})
-	body := `{"app_id":"test-app-key","app_secret":"` + xgjTestAppSecret + `","push_url":"https://corealgos.com/api/v1/webhook/xianguanjia","base_url":"https://open.goofish.pro"}`
+	body := `{"app_id":"test-app-key","app_secret":"` + xgjTestAppSecret + `","push_url":"https://corealgos.top/api/v1/webhook/xianguanjia","base_url":"https://open.goofish.pro"}`
 	w := doXgjRequest(t, h, http.MethodPut, "/admin/xianguanjia/config", body)
 	require.Equal(t, http.StatusOK, w.Code)
 	code, _ := decodeXgjBody(t, w)

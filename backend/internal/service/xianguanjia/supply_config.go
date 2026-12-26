@@ -33,7 +33,7 @@ import (
 // Get 时解密返回；落库列名统一 *_encrypted。真实凭证绝不写入本文件/测试/证据。
 
 // DefaultSupplyGatewayPath 是货源被调接口的网关前缀（闲管家 → 我方）。
-// 与总单契约一致：POST https://corealgos.com/api/v1/xgj-supply/<接口>。
+// 与总单契约一致：POST https://corealgos.top/api/v1/xgj-supply/<接口>。
 const DefaultSupplyGatewayPath = "/api/v1/xgj-supply"
 
 // ErrSupplyNoConfig 表示货源凭证未配置（无 active 行，或四要素存在缺失）。

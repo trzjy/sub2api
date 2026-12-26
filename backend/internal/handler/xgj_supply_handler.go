@@ -9,7 +9,7 @@ import (
 
 // D6e: 货源模式（虚拟货源提卡）公开接口处理器（验签中间件宿主）。
 //
-// 网关契约：闲管家 → POST https://corealgos.com/api/v1/xgj-supply/goofish/...，
+// 网关契约：闲管家 → POST https://corealgos.top/api/v1/xgj-supply/goofish/...，
 // 验签由 xianguanjia.SupplySignMiddleware 在路由组层完成（本 handler 不再验签）。
 // 响应信封为官方 {code,msg,data}（code==0 成功），与面板 response.Success 不同。
 //

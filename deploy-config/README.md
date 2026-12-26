@@ -1,6 +1,6 @@
 # Sub2API 部署配置 (deploy-config)
 
-本目录存放 `corealgos.com` 生产环境的 Sub2API 部署配置，随源码仓库（fork `trzjy/sub2api`）一同版本管理。
+本目录存放 `corealgos.top` 生产环境的 Sub2API 部署配置，随源码仓库（fork `trzjy/sub2api`）一同版本管理。
 
 ## 目录内容
 

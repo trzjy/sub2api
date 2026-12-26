@@ -71,7 +71,7 @@ export default {
       mchSecretKeepBlank: 'Leave blank to keep the current secret',
       mchSecretTail: 'Current secret tail: {tail}',
       gateway: 'Gateway (read-only)',
-      gatewayHint: 'Gateway prefix Xianguanjia calls, e.g. https://corealgos.com/api/v1/xgj-supply',
+      gatewayHint: 'Gateway prefix Xianguanjia calls, e.g. https://corealgos.top/api/v1/xgj-supply',
       save: 'Save',
       saving: 'Saving…',
       saved: 'Supply configuration saved',

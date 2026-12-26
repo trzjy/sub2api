@@ -1058,7 +1058,7 @@ type GatewayConfig struct {
 	// 默认 140：非流式总预算 guard+25s=165s、流式带心跳 2*guard+10s=290s，
 	// 均低于 nginx proxy_read_timeout/send_timeout=300s
 	// 与 HTTP 层 defaultResponseHeaderTimeout=300s，流式路径余量仅 10s。
-	// 当前部署 corealgos.com 为灰云直连源站（DNS 解析到生产机自身 IP、响应头无
+	// 当前部署 corealgos.top 为灰云直连源站（DNS 解析到生产机自身 IP、响应头无
 	// cf-ray、nginx 无 cf-connecting-ip），Cloudflare ~125s 墙不适用于本链路。
 	// 若将来启用 CF 橙云前沿必须按自身边缘墙重新评估：余量只有 10s，
 	// 橙云必然先撞墙，不得沿用此默认。

@@ -71,7 +71,7 @@ export default {
       mchSecretKeepBlank: '留空表示保留当前密钥',
       mchSecretTail: '当前密钥末 4 位：{tail}',
       gateway: '网关地址（只读）',
-      gatewayHint: '闲管家调用我方的网关前缀，形如 https://corealgos.com/api/v1/xgj-supply',
+      gatewayHint: '闲管家调用我方的网关前缀，形如 https://corealgos.top/api/v1/xgj-supply',
       save: '保存',
       saving: '保存中…',
       saved: '货源配置已保存',

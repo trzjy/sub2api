@@ -242,7 +242,7 @@ gateway:
   # 只接受 30–140，0 与越界一律失败关闭（无禁用路径、不回退无护栏旧行为）。
   # 默认 140：非流式总预算 guard+25s=165s、流式带心跳 2*guard+10s=290s，仍低于 nginx
   # proxy_read_timeout/send_timeout=300s 与 HTTP 层 defaultResponseHeaderTimeout=300s（余量 10s）。
-  # 当前部署 corealgos.com 为灰云直连源站（DNS 解析到生产机自身 IP、响应头无 cf-ray、
+  # 当前部署 corealgos.top 为灰云直连源站（DNS 解析到生产机自身 IP、响应头无 cf-ray、
   # nginx 无 cf-connecting-ip），Cloudflare ~125s 墙不适用于本链路。流式预算 290s 约为该墙的
   # 2.3 倍，余量仅 10s；任何带 CF 橙云前沿的部署不得沿用此默认，须按自身边缘墙重算（橙云必然先于本地墙掐断）。
   upstream_first_byte_guard_seconds: 140

@@ -36,7 +36,7 @@ async def main() -> None:
             message = (
                 "闲鱼服务器浏览器人脸验证测试\n\n"
                 f"闲鱼账号: {account.account_id}\n"
-                "验证入口: https://corealgos.com/admin/xianyu/accounts"
+                "验证入口: https://corealgos.top/admin/xianyu/accounts"
             )
             sent = await send_webhook_notification(
                 {

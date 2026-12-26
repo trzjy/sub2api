@@ -24,7 +24,7 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-// TestLiveNonstreamToStream 对真实生产上游(corealgos.com,OpenAI 兼容中转)做
+// TestLiveNonstreamToStream 对真实生产上游(corealgos.top,OpenAI 兼容中转)做
 // 非流式→流式转换端到端实测(方案 docs-local/nonstream-to-stream-conversion-plan.md §4.8)。
 //
 // 单测全部用 httptest 假上游;本卡补真实网络 SSE 的端到端证据:谓词命中 → 上游强制

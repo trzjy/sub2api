@@ -18,8 +18,8 @@ func xunhupayTestConfig() map[string]string {
 		"appId":     "test_appid_123",
 		"appSecret": "test_appsecret",
 		"apiBase":   "https://api.xunhupay.com",
-		"notifyUrl": "https://corealgos.com/api/v1/payment/webhook/xunhupay",
-		"returnUrl": "https://corealgos.com/payment/result",
+		"notifyUrl": "https://corealgos.top/api/v1/payment/webhook/xunhupay",
+		"returnUrl": "https://corealgos.top/payment/result",
 	}
 }
 

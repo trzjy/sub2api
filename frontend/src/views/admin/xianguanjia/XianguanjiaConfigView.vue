@@ -41,7 +41,7 @@
           </div>
           <div>
             <label class="mb-1 block text-sm font-medium">{{ t('admin.xianguanjia.pushUrl') }}</label>
-            <input v-model="form.push_url" class="input w-full" placeholder="https://corealgos.com/api/v1/webhook/xianguanjia" />
+            <input v-model="form.push_url" class="input w-full" placeholder="https://corealgos.top/api/v1/webhook/xianguanjia" />
             <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ t('admin.xianguanjia.pushUrlHint') }}</p>
           </div>
           <div>
